@@ -9,7 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 
 
-PACKAGE = "app.butone.vpn.adstest"
+PACKAGE = "app.butone.vpn"
 VPN_DIALOG_PACKAGE = "com.android.vpndialogs"
 MAIN_TITLE = "Нажмите, чтобы подключиться"
 DISCLOSURE_TITLE = "Как butone использует VPN"
@@ -104,6 +104,12 @@ def run_smoke(apk, output):
     by_label("Конфиденциальность")
     screenshot(output / "01-main.png")
     assert_no_vpn_service()
+    tap(by_label("Серверы"))
+    by_label("Проверенные серверы")
+    by_label("Включите VPN, чтобы проверить серверы.")
+    screenshot(output / "02-server-picker.png")
+    tap(by_label("Закрыть"))
+    by_label(MAIN_TITLE)
 
     recording = subprocess.Popen(
         ["adb", "shell", "screenrecord", "--time-limit", "90", "--bit-rate", "4000000", VIDEO],
@@ -141,7 +147,7 @@ def run_smoke(apk, output):
     if f"Process: {PACKAGE}," in crashes:
         raise AssertionError("Android logged a butone crash")
     (output / "result.txt").write_text(
-        "Passed on Android API 36 emulator: launch, VPN disclosure, refusal, repeat prompt, "
+        "Passed on Android API 36 emulator: launch, server picker, VPN disclosure, refusal, repeat prompt, "
         "Android permission prompt and cancellation. VPN service never ran.\n",
         encoding="utf-8",
     )

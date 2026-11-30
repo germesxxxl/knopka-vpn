@@ -292,7 +292,9 @@ private fun Info(phase: Phase, status: VpnStatus) {
                 val progress = progressOf(status) ?: ConnectionProgress()
                 Title(stageTitle(progress.stage))
                 Sub(progress.detail, maxWidth = true)
-                if (progress.candidateTotal > 0) {
+                if (progress.candidateIndex > 0) {
+                    Sub("Проверено в текущем поиске · ${progress.candidateIndex}")
+                } else if (progress.candidateTotal > 0) {
                     Sub("Сервер ${progress.candidateIndex} из ${progress.candidateTotal}")
                 } else if (progress.total > 0) {
                     Sub("Отвечают ${progress.alive} из ${progress.total} серверов")
@@ -385,10 +387,10 @@ private fun ConnectionServiceGrid(completed: List<ServiceAvailability>) {
 }
 
 @Composable
-private fun SearchTimer(startedAt: Long) {
-    val now by produceState(System.currentTimeMillis(), startedAt) {
+internal fun SearchTimer(startedAt: Long) {
+    val now by produceState(android.os.SystemClock.elapsedRealtime(), startedAt) {
         while (true) {
-            value = System.currentTimeMillis()
+            value = android.os.SystemClock.elapsedRealtime()
             delay(1_000L)
         }
     }

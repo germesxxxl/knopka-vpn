@@ -16,11 +16,8 @@ object ConfigBuilder {
     const val AUTO_GROUP = "AUTO"
     const val CONTROLLER_PORT = 9090
     const val MIXED_PORT = 7890
-    private const val TEST_URL = "https://www.youtube.com/generate_204"
-
     fun build(sources: List<Source>, secret: String): String {
         val providers = sources.joinToString("\n") { s ->
-            val lazy = s.id == "ru_vless_full" || s.id == "global_reserve"
             """
             |  ${s.id}:
             |    type: file
@@ -29,12 +26,7 @@ object ConfigBuilder {
             |      skip-cert-verify: false
             |      additional-prefix: "[${s.id}] "
             |    health-check:
-            |      enable: true
-            |      url: $TEST_URL
-            |      interval: 600
-            |      lazy: $lazy
-            |      timeout: 5000
-            |      expected-status: 204
+            |      enable: false
             """.trimMargin()
         }
         val use = sources.joinToString(", ") { it.id }

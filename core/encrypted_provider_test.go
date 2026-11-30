@@ -62,7 +62,11 @@ proxies:
 	}
 	var names []string
 	for _, proxy := range document.Proxies {
-		names = append(names, stringField(proxy, "name"))
+		name := stringField(proxy, "name")
+		if !profileSuffix.MatchString(name) {
+			t.Fatalf("node is missing a profile identity: %s", name)
+		}
+		names = append(names, profileSuffix.ReplaceAllString(name, ""))
 		if proxy["skip-cert-verify"] != false {
 			t.Fatalf("%s disabled certificate verification", proxy["name"])
 		}
@@ -85,5 +89,31 @@ proxies:
 func TestFilterEncryptedProviderRejectsPlainOnly(t *testing.T) {
 	if _, err := FilterEncryptedProvider("proxies: [{name: plain, type: http, server: vpn.example.org, port: 80}]"); err == nil {
 		t.Fatal("a plaintext-only provider was accepted")
+	}
+}
+
+func TestFilterProviderDeduplicatesBeforeLimit(t *testing.T) {
+	const input = `proxies:
+- {name: first, type: trojan, server: example.org, port: 443, password: one}
+- {name: duplicate, type: trojan, server: example.org, port: 443, password: one}
+- {name: other, type: trojan, server: example.org, port: 443, password: two}
+- {name: excess, type: trojan, server: example.org, port: 443, password: three}
+`
+	filtered, err := FilterProvider(input, 2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal([]byte(filtered), &document); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, proxy := range document.Proxies {
+		names = append(names, profileSuffix.ReplaceAllString(stringField(proxy, "name"), ""))
+	}
+	if !reflect.DeepEqual(names, []string{"first", "other"}) {
+		t.Fatalf("selected profiles: %v", names)
 	}
 }

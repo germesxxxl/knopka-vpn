@@ -28,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -67,8 +68,10 @@ class TvActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme(primary = Palette.Green)) {
                 val status by VpnState.status.collectAsStateWithLifecycle()
                 var accepted by remember { mutableStateOf(prefs.getBoolean("disclaimer_ok", false)) }
+                var showServers by remember { mutableStateOf(false) }
                 if (accepted) {
-                    TvScreen(status = status, onToggle = ::toggle)
+                    TvScreen(status = status, onToggle = ::toggle, onServers = { showServers = true })
+                    if (showServers) ServerPicker(status) { showServers = false }
                 } else {
                     TvDisclaimer {
                         prefs.edit().putBoolean("disclaimer_ok", true).apply()
@@ -90,7 +93,7 @@ class TvActivity : ComponentActivity() {
 }
 
 @Composable
-private fun TvScreen(status: VpnStatus, onToggle: () -> Unit) {
+private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> Unit) {
     val active = status is VpnStatus.Connecting || status is VpnStatus.Connected
     val ready = status is VpnStatus.Connected && status.node != null
     val error = status as? VpnStatus.Error
@@ -195,6 +198,13 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit) {
                     VpnStatus.Disconnected -> "Нажмите центральную кнопку на пульте"
                 }
                 Text(details, color = Palette.TextDim, fontSize = 25.sp, lineHeight = 34.sp)
+                if (status is VpnStatus.Connecting) {
+                    if (status.progress.candidateIndex > 0) {
+                        Text("Проверено · ${status.progress.candidateIndex}", color = Palette.TextDim)
+                    }
+                    SearchTimer(status.progress.startedAt)
+                }
+                TextButton(onClick = onServers) { Text("Серверы", fontSize = 23.sp) }
             }
         }
 

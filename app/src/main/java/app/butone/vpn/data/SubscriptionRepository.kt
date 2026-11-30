@@ -44,17 +44,7 @@ class SubscriptionRepository(private val context: Context) {
         ruleDir.mkdirs()
         for (name in RULE_FILES) copyAsset("rules/$name", File(ruleDir, name), overwrite = true)
 
-        return sources.filter { source ->
-            val file = providerFile(source)
-            if (!BuildConfig.IS_TV) return@filter prepareEncrypted(source, file)
-            if (!isValid(file)) {
-                // An asset snapshot has no network freshness timestamp, so it
-                // will be refreshed during this first active session.
-                stampFile(source).delete()
-                copyAsset("subs/${source.id}.yaml", file, overwrite = true)
-            }
-            isValid(file)
-        }
+        return sources.filter { prepareCache(it, providerFile(it)) }
     }
 
     fun staleSources(maxAgeMs: Long = MAX_AGE_MS): List<Source> {
@@ -92,7 +82,7 @@ class SubscriptionRepository(private val context: Context) {
                 } finally {
                     conn.disconnect()
                 }
-                val prepared = prepareProvider(body) ?: continue
+                val prepared = prepareProvider(source, body) ?: continue
 
                 val candidate = File(providerDir, "${source.id}.download")
                 candidate.writeBytes(prepared)
@@ -150,41 +140,35 @@ class SubscriptionRepository(private val context: Context) {
         }
     }
 
-    private fun isValid(file: File): Boolean {
-        if (!file.exists() || file.length() <= 0 || file.length() > MAX_DOWNLOAD_BYTES.toLong()) return false
-        return isValid(file.readBytes())
-    }
-
-    private fun isValid(body: ByteArray): Boolean = runCatching {
-        Core.validateProvider(String(body, Charsets.UTF_8))
-    }.isSuccess
-
-    private fun prepareProvider(body: ByteArray): ByteArray? {
+    private fun prepareProvider(source: Source, body: ByteArray): ByteArray? {
         if (body.isEmpty() || body.size > MAX_DOWNLOAD_BYTES) return null
-        if (BuildConfig.IS_TV) return body.takeIf(::isValid)
+        val reserve = source.id == "fox_reserve"
         return runCatching {
-            Core.filterEncryptedProvider(String(body, Charsets.UTF_8)).toByteArray(Charsets.UTF_8)
+            Core.filterProvider(
+                String(body, Charsets.UTF_8), if (reserve) 64L else 2_000L,
+                reserve || !BuildConfig.IS_TV,
+            ).toByteArray(Charsets.UTF_8)
         }.getOrNull()
     }
 
     /** Revalidates an older cache before letting the phone core open it. */
-    private fun prepareEncrypted(source: Source, file: File): Boolean = runCatching {
+    private fun prepareCache(source: Source, file: File): Boolean = runCatching {
         val cached = file.takeIf { it.isFile && it.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() }
             ?.readBytes()
         if (cached != null) {
-            val approvedCache = prepareProvider(cached)
+            val approvedCache = prepareProvider(source, cached)
             if (approvedCache != null) {
                 if (!approvedCache.contentEquals(cached)) writeProviderAtomically(file, approvedCache)
                 return@runCatching true
             }
         }
         val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
-        val approvedAsset = prepareProvider(asset) ?: return@runCatching false
+        val approvedAsset = prepareProvider(source, asset) ?: return@runCatching false
         writeProviderAtomically(file, approvedAsset)
         // The bundled snapshot has no network freshness timestamp.
         stampFile(source).delete()
         true
-    }.onFailure { Log.w(TAG, "Could not prepare encrypted provider ${source.id}", it) }
+    }.onFailure { Log.w(TAG, "Could not prepare provider ${source.id}", it) }
         .getOrDefault(false)
 
     private fun readProvider(input: InputStream): ByteArray {

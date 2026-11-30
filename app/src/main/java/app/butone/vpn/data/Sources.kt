@@ -43,5 +43,6 @@ object Sources {
         // Independently collected and multi-pass checked nodes. Kept as a
         // lazy last-resort pool because its tests are not performed in Russia.
         Source("global_reserve", radikal("fast/clash.yaml")),
+        Source("fox_reserve", listOf("https://sub.foxdetector.com/en/top500/clash.yaml")),
     )
 }

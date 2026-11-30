@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       build_run_id:
-        description: Successful Build APK run ID with a test ads APK
+        description: Successful Build APK run ID with a phone emulator APK
         type: string
         required: true
 
@@ -44,7 +44,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.build_run_id || github.event.workflow_run.id }}
-          name: butone-phone-test-ads
+          name: butone-phone-emulator
           path: test-build
 
       - name: Enable emulator KVM access
@@ -60,7 +60,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: python3 scripts/android-release-smoke.py test-build/butone-phone-ads-test.apk android-smoke
+          script: python3 scripts/android-release-smoke.py test-build/butone-phone-emulator.apk android-smoke
 
       - uses: actions/upload-artifact@v4
         if: always()

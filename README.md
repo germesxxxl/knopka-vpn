@@ -45,7 +45,6 @@ base64 -w0 release.jks > release.jks.b64
 | `vpn/ConfigBuilder.kt` | Конфиг Mihomo: автовыбор сервера, DNS, правила «РФ напрямую» |
 | `data/Sources.kt` | Откуда брать серверы (и зеркала) |
 | `ui/MainActivity.kt` | Экран с кнопкой |
-| `ads/Ads.kt` | Подключение рекламной сети |
 | `scripts/fetch-assets.sh` | Вшивает в APK правила и снимок списков |
 | `windows/Butone.Windows/` | Приложение Windows 11: системный TUN, интерфейс и автоматическое переключение |
 

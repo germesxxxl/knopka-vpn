@@ -1,16 +1,27 @@
 package core
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
 
+var profileSuffix = regexp.MustCompile(` \[#([0-9a-f]{24})\]$`)
+
 // FilterEncryptedProvider imports only the proxy list from a third-party YAML
 // file and drops candidates without an approved encrypted transport.
 func FilterEncryptedProvider(data string) (string, error) {
+	return FilterProvider(data, 2000, true)
+}
+
+// FilterProvider assigns stable identities and keeps only the requested number
+// of distinct profiles. TV can retain its existing protocol compatibility.
+func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) {
 	const maxProviderBytes = 2 * 1024 * 1024
 	if len(data) == 0 || len(data) > maxProviderBytes {
 		return "", errors.New("provider size is outside 1..2097152 bytes")
@@ -21,13 +32,15 @@ func FilterEncryptedProvider(data string) (string, error) {
 	if err := yaml.Unmarshal([]byte(data), &document); err != nil {
 		return "", errors.New("invalid provider YAML")
 	}
-	if len(document.Proxies) == 0 || len(document.Proxies) > 2000 {
+	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 2000 {
 		return "", errors.New("provider must contain 1..2000 proxies")
 	}
 	accepted := document.Proxies[:0]
+	seen := make(map[string]bool)
 	for _, item := range document.Proxies {
 		proxy, unambiguous := canonicalProxy(item)
-		if !unambiguous || !encryptedProxy(proxy) {
+		name := profileSuffix.ReplaceAllString(stringField(proxy, "name"), "")
+		if !unambiguous || name == "" || (encryptedOnly && !encryptedProxy(proxy)) {
 			continue
 		}
 		// The app owns the routing and trust settings. A profile cannot select
@@ -39,7 +52,22 @@ func FilterEncryptedProvider(data string) (string, error) {
 			delete(proxy, key)
 		}
 		proxy["skip-cert-verify"] = false
+		delete(proxy, "name")
+		fingerprint, err := json.Marshal(proxy)
+		if err != nil {
+			continue
+		}
+		hash := sha256.Sum256(fingerprint)
+		id := fmt.Sprintf("%x", hash[:12])
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		proxy["name"] = name + " [#" + id + "]"
 		accepted = append(accepted, proxy)
+		if len(accepted) == limit {
+			break
+		}
 	}
 	if len(accepted) == 0 {
 		return "", errors.New("provider contains no approved encrypted proxies")

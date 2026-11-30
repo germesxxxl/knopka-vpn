@@ -5,6 +5,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.SystemClock
@@ -24,10 +26,14 @@ import app.butone.vpn.ui.TvActivity
 import core.Core
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -35,6 +41,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 class ButoneVpnService : VpnService() {
@@ -47,12 +54,8 @@ class ButoneVpnService : VpnService() {
     private var monitorJob: Job? = null
     private var refreshJob: Job? = null
     private var recoveryJob: Job? = null
-    private var standbyJob: Job? = null
     private var recoveryAttempts = 0
     @Volatile private var searchStartedAtMs = 0L
-    @Volatile private var standbyScanActive = false
-    @Volatile private var hotStandbys: List<HotStandby> = emptyList()
-    @Volatile private var lastStandbyScanAt = 0L
     private val journal by lazy { EventJournal(this) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -81,22 +84,21 @@ class ButoneVpnService : VpnService() {
     override fun onDestroy() {
         monitorJob?.cancel()
         refreshJob?.cancel()
-        standbyJob?.cancel()
         scope.cancel()
         if (Core.isRunning()) Core.stop()
         tun?.close()
         tun = null
         VpnState.apiSecret = null
+        VpnState.resetDirectory()
         if (VpnState.status.value !is VpnStatus.Error) VpnState.set(VpnStatus.Disconnected)
         super.onDestroy()
     }
 
     private fun startVpnLocked() {
         if (tun != null) return
-        val startedAt = System.currentTimeMillis()
+        val startedAt = SystemClock.elapsedRealtime()
         searchStartedAtMs = startedAt
-        hotStandbys = emptyList()
-        lastStandbyScanAt = 0L
+        VpnState.resetDirectory()
         VpnState.set(
             VpnStatus.Connecting(
                 ConnectionProgress(
@@ -155,14 +157,9 @@ class ButoneVpnService : VpnService() {
         monitorJob?.cancel()
         refreshJob?.cancel()
         recoveryJob?.cancel()
-        standbyJob?.cancel()
         monitorJob = null
         refreshJob = null
         recoveryJob = null
-        standbyJob = null
-        standbyScanActive = false
-        hotStandbys = emptyList()
-        lastStandbyScanAt = 0L
         searchStartedAtMs = 0L
         try {
             if (Core.isRunning()) Core.stop()
@@ -172,6 +169,7 @@ class ButoneVpnService : VpnService() {
         tun?.close()
         tun = null
         VpnState.apiSecret = null
+        VpnState.resetDirectory()
         VpnState.set(finalStatus)
         journal.record("vpn_stopped", "VPN остановлен", mapOf("status" to finalStatus.toString()))
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -196,432 +194,385 @@ class ButoneVpnService : VpnService() {
         refreshJob = scope.launch { refreshSubscriptions(repo, CoreApi(secret), names) }
     }
 
-    /**
-     * Selects and periodically re-validates a node using real service traffic.
-     * Latency is only a shortlist signal; it can never mark the VPN ready alone.
-     */
-    private suspend fun monitor(
-        repo: SubscriptionRepository,
-        api: CoreApi,
-        providers: Set<String>,
-    ) {
-        val nm = getSystemService(android.app.NotificationManager::class.java)
-        val reputation = NodeReputation(this)
-        val checker = ServiceHealthChecker()
-        val trafficWatchdog = TrafficWatchdog()
-        var since: Long? = null
-        var selected: Selection? = null
-        var lastQuickProbeAt = 0L
-        var quickProbeFailures = 0
-        var trafficSuspicion = false
-        var unavailableSince = SystemClock.elapsedRealtime()
-        var pollFailures = 0
-        var failedSelectionRounds = 0
-        var healthCheckRequested = false
-        var network = EventJournal.networkKind(this)
-        var searchStartedAt = ensureSearchStartedAt()
-        var lastProgress = ConnectionProgress(
-            stage = ConnectionStage.CHECKING_SERVERS,
-            detail = "Оцениваем доступные серверы",
-            startedAt = searchStartedAt,
-        )
+    /** Tests candidates independently of the selected route. */
+    private suspend fun monitor(repo: SubscriptionRepository, api: CoreApi, providers: Set<String>) =
+        coroutineScope {
+            val nm = getSystemService(android.app.NotificationManager::class.java)
+            val checker = ServiceHealthChecker()
+            val watchdog = TrafficWatchdog()
+            var network = networkKey()
+            var reputation = NodeReputation(this@ButoneVpnService, network)
+            var since: Long? = null
+            var selected: CoreApi.Candidate? = null
+            var report: Deferred<ServiceHealthChecker.Report>? = null
+            var manual = false
+            var message: String? = null
+            var lastProbeAt = 0L
+            var failures = 0
+            var suspected = false
+            var errors = 0
+            var unavailableSince = SystemClock.elapsedRealtime()
+            var nextScanAt = 0L
+            var catalog = emptyList<CoreApi.Candidate>()
+            var catalogAt = 0L
+            val attempted = mutableSetOf<String>()
+            val verified = linkedMapOf<String, HotStandby>()
+            var scan: Deferred<List<ProbeResult>>? = null
+            var checked = 0
 
-        while (currentCoroutineContext().isActive) {
-            try {
-                val currentNetwork = EventJournal.networkKind(this)
-                if (currentNetwork != network) {
-                    journal.record("network_change", "Сеть изменилась", mapOf("from" to network, "to" to currentNetwork))
-                    network = currentNetwork
-                    selected = null
-                    lastQuickProbeAt = 0L
-                    quickProbeFailures = 0
-                    trafficSuspicion = false
-                    trafficWatchdog.reset()
-                    hotStandbys = emptyList()
-                    lastStandbyScanAt = 0L
-                    searchStartedAt = beginSearchNow()
-                }
-                val s = api.status(providers)
-                currentCoroutineContext().ensureActive()
-                pollFailures = 0
-                val now = SystemClock.elapsedRealtime()
-                val stillSelected = selected?.candidate?.name == s.node && s.currentAlive
-
-                if (stillSelected) {
-                    val snapshot = runCatching { api.trafficSnapshot(selected?.candidate?.name) }
-                        .onFailure { Log.w(TAG, "traffic snapshot: $it") }
-                        .getOrNull()
-                    if (snapshot != null) {
-                        val evaluation = trafficWatchdog.observe(
-                            snapshot = snapshot,
-                            now = now,
-                            ignoreSample = standbyScanActive,
-                        )
-                        if (evaluation.suspect) {
-                            if (!trafficSuspicion) {
-                                journal.record(
-                                    "traffic_stall_suspected",
-                                    "Обнаружен исходящий трафик без нормального ответа",
-                                    mapOf(
-                                        "node" to selected?.candidate?.name?.let { CoreApi.prettyName(it) },
-                                        "reason" to evaluation.reason,
-                                        "active" to snapshot.activeProxied,
-                                        "upload_only" to snapshot.uploadOnlyProxied,
-                                        "dns_stalled" to snapshot.stalledDnsConnections,
-                                    ),
-                                )
-                            }
-                            trafficSuspicion = true
-                        }
-                    }
-                }
-
-                val probeInterval = when {
-                    trafficSuspicion -> TRAFFIC_CONFIRM_INTERVAL_MS
-                    quickProbeFailures > 0 -> QUICK_RETRY_INTERVAL_MS
-                    else -> QUICK_PROBE_INTERVAL_MS
-                }
-                if (stillSelected && now - lastQuickProbeAt >= probeInterval) {
-                    lastQuickProbeAt = now
-                    val quickOk = runCatching { api.probeSelectedQuorum() }
-                        .onFailure { Log.w(TAG, "quick outbound probe: $it") }
-                        .getOrDefault(false)
-                    if (quickOk) {
-                        if (trafficSuspicion || quickProbeFailures > 0) {
-                            journal.record(
-                                "traffic_recovered",
-                                "Туннель ответил на независимые проверки; сервер сохраняем",
-                                mapOf("node" to selected?.candidate?.name?.let { CoreApi.prettyName(it) }),
-                            )
-                        }
-                        quickProbeFailures = 0
-                        trafficSuspicion = false
-                        trafficWatchdog.reset()
-                    } else {
-                        quickProbeFailures++
-                        val required = if (trafficSuspicion) {
-                            TRAFFIC_FAILURES_BEFORE_SWITCH
-                        } else {
-                            QUICK_FAILURES_BEFORE_RECHECK
-                        }
-                        journal.record(
-                            if (quickProbeFailures >= required) "quick_probe_failed" else "quick_probe_warning",
-                            if (quickProbeFailures >= required)
-                                "Независимые проверки подтвердили потерю связи"
-                            else
-                                "Проверка не прошла; ждём повторное подтверждение",
-                            mapOf(
-                                "node" to selected?.candidate?.name?.let { CoreApi.prettyName(it) },
-                                "attempt" to quickProbeFailures,
-                                "required" to required,
-                                "traffic_suspected" to trafficSuspicion,
-                            ),
-                        )
-                    }
-                }
-
-                val requiredFailures = if (trafficSuspicion) {
-                    TRAFFIC_FAILURES_BEFORE_SWITCH
-                } else {
-                    QUICK_FAILURES_BEFORE_RECHECK
-                }
-                val failureConfirmed = stillSelected && quickProbeFailures >= requiredFailures
-                if (failureConfirmed) {
-                    val failed = selected
-                    if (failed != null) {
-                        val cooldown = reputation.recordFailure(failed.candidate.id)
-                        val closed = runCatching { api.closeConnectionsThrough(failed.candidate.name) }
-                            .getOrDefault(0)
-                        journal.record(
-                            "traffic_stall_confirmed",
-                            "Рабочий сервер перестал передавать ответы; переключаемся на резерв",
-                            mapOf(
-                                "node" to CoreApi.prettyName(failed.candidate.name),
-                                "closed_connections" to closed,
-                                "cooldown_minutes" to cooldown / 60_000,
-                            ),
-                        )
-                    }
-                    selected = null
-                    quickProbeFailures = 0
-                    trafficSuspicion = false
-                    trafficWatchdog.reset()
-                    searchStartedAt = beginSearchNow()
-                    if (unavailableSince == 0L) unavailableSince = now
-                }
-
-                val selectedStillAlive = selected?.candidate?.name == s.node && s.currentAlive
-                val needsCheck = selected == null || !selectedStillAlive
-                if (needsCheck) {
-                    val preferred = if (failureConfirmed) null else selected?.candidate?.name
-                    if (selected == null || !selectedStillAlive) {
-                        selected = null
-                        searchStartedAt = ensureSearchStartedAt()
-                    }
-                    lastProgress = ConnectionProgress(
-                        stage = ConnectionStage.CHECKING_SERVERS,
-                        detail = "Найдено ${s.alive} отвечающих серверов",
-                        startedAt = searchStartedAt,
-                        alive = s.alive,
-                        total = s.total,
-                    )
-                    fun publishProgress(progress: ConnectionProgress) {
-                        lastProgress = progress
-                        val current = selected
-                        VpnState.set(
-                            if (current == null) VpnStatus.Connecting(progress)
-                            else connectedStatus(current, s.alive, s.total, since, progress)
-                        )
-                    }
-                    publishProgress(lastProgress)
-                    selected = providerMutationLock.withLock {
-                        findWorkingNode(
-                            api = api,
-                            providers = providers,
-                            reputation = reputation,
-                            checker = checker,
-                            preferred = preferred,
-                            standbyIds = freshStandbyIds(),
-                            startedAt = searchStartedAt,
-                            alive = s.alive,
-                            total = s.total,
-                            onProgress = ::publishProgress,
-                        )
-                    }
-                    lastQuickProbeAt = SystemClock.elapsedRealtime()
-                    quickProbeFailures = 0
-                    trafficSuspicion = false
-                    trafficWatchdog.reset()
-                    if (selected == null) {
-                        failedSelectionRounds++
-                    } else {
-                        failedSelectionRounds = 0
-                    }
-                }
-
-                val ready = selected != null
-                if (ready && since == null) since = System.currentTimeMillis()
-                if (ready) {
-                    if (unavailableSince != 0L) {
-                        journal.record(
-                            "vpn_ready",
-                            "Найден рабочий сервер",
-                            mapOf("node" to CoreApi.prettyName(selected!!.candidate.name), "pool" to poolName(selected!!.candidate.pool)),
-                        )
-                    }
-                    unavailableSince = 0L
-                    healthCheckRequested = false
-                    recoveryAttempts = 0
-                    failedSelectionRounds = 0
-                    searchStartedAtMs = 0L
-                    scheduleStandbyScan(api, providers, reputation, selected!!)
-                } else if (unavailableSince == 0L) {
-                    unavailableSince = now
-                }
-
-                val chosen = selected
-                val pretty = chosen?.candidate?.name?.let { CoreApi.prettyName(it) }
-                VpnState.set(
-                    if (chosen == null) VpnStatus.Connecting(lastProgress)
-                    else connectedStatus(chosen, s.alive, s.total, since)
+            fun publishDirectory(pending: String? = null) {
+                val cutoff = SystemClock.elapsedRealtime() - VERIFIED_FRESH_MS
+                verified.values.removeAll { it.checkedAt < cutoff && it.candidate.id != selected?.id }
+                VpnState.directoryState.value = ServerDirectory(
+                    servers = verified.values.filter { it.checkedAt >= cutoff }.map {
+                        with(it.candidate) { VerifiedServer(id, CoreApi.prettyName(name), CoreApi.country(name), delayMs) }
+                    },
+                    selectedId = selected?.id,
+                    manual = manual,
+                    pendingId = pending,
+                    message = message,
                 )
-                val text = if (ready) "Подключено · $pretty · ${chosen?.candidate?.delayMs} мс" else "Подбираем лучший сервер…"
-                nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), text))
-                if (!ready && !healthCheckRequested) {
-                    healthCheckRequested = true
-                    scope.launch {
-                        providerMutationLock.withLock {
-                            providers.forEach { provider ->
-                                runCatching { api.healthCheckProvider(provider) }
-                                    .onFailure { Log.w(TAG, "health check $provider: $it") }
+            }
+
+            fun record(result: ProbeResult) {
+                val candidate = result.candidate
+                if (result.delayMs == null) {
+                    verified.remove(candidate.id)
+                    reputation.recordFailure(candidate.id)
+                    return
+                }
+                val measured = candidate.copy(delayMs = result.delayMs)
+                verified[candidate.id] = HotStandby(measured, SystemClock.elapsedRealtime())
+                reputation.recordSuccess(candidate.id)
+            }
+
+            fun connecting(detail: String, checkedCount: Int = 0) {
+                VpnState.set(VpnStatus.Connecting(ConnectionProgress(
+                    stage = ConnectionStage.CHECKING_SERVERS,
+                    detail = detail,
+                    startedAt = ensureSearchStartedAt(),
+                    candidateIndex = checkedCount,
+                    total = catalog.size,
+                )))
+            }
+
+            fun promote(candidate: CoreApi.Candidate, byUser: Boolean) {
+                api.selectNode(candidate.name)
+                val old = selected
+                selected = candidate
+                manual = byUser
+                report?.cancel()
+                report = async {
+                    checker.check().also { result ->
+                        journal.record("service_probe", "Проверка четырёх сервисов", mapOf(
+                            "node" to CoreApi.prettyName(candidate.name), "result" to result.compact(),
+                        ))
+                    }
+                }
+                reputation.remember(candidate.id)
+                verified[candidate.id] = HotStandby(candidate, SystemClock.elapsedRealtime())
+                since = since ?: System.currentTimeMillis()
+                unavailableSince = 0L
+                searchStartedAtMs = 0L
+                lastProbeAt = SystemClock.elapsedRealtime()
+                failures = 0
+                suspected = false
+                recoveryAttempts = 0
+                watchdog.reset()
+                if (old != null && old.id != candidate.id) {
+                    launch { runCatching { api.closeConnectionsThrough(old.name) } }
+                }
+                journal.record("vpn_ready", "Найден рабочий сервер", mapOf(
+                    "node" to CoreApi.prettyName(candidate.name), "pool" to poolName(candidate.pool),
+                    "latency" to candidate.delayMs, "manual" to byUser,
+                ))
+            }
+
+            var choice: String? = null
+            while (isActive) {
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    val newNetwork = networkKey()
+                    if (newNetwork != network) {
+                        journal.record("network_change", "Сеть изменилась")
+                        network = newNetwork
+                        reputation = NodeReputation(this@ButoneVpnService, network)
+                        scan?.cancel()
+                        scan = null
+                        report?.cancel()
+                        report = null
+                        verified.clear()
+                        attempted.clear()
+                        checked = 0
+                        if (selected != null) beginSearchNow()
+                        selected = null
+                        manual = false
+                        message = null
+                        watchdog.reset()
+                        unavailableSince = now
+                        nextScanAt = 0
+                        publishDirectory()
+                    }
+                    if (scan?.isCompleted == true) {
+                        val results = scan!!.await()
+                        scan = null
+                        if (network == networkKey()) results.forEach(::record)
+                    }
+                    if (catalogAt == 0L || now - catalogAt >= CATALOG_POLL_MS) {
+                        catalog = api.candidates(providers)
+                        catalogAt = now
+                        val configured = catalog.mapTo(hashSetOf()) { it.id }
+                        verified.keys.retainAll(configured)
+                        attempted.retainAll(configured)
+                    }
+
+                    val current = selected
+                    if (current != null) {
+                        val evaluation = runCatching {
+                            watchdog.observe(api.trafficSnapshot(current.name), now, false)
+                        }.getOrNull()
+                        if (evaluation?.suspect == true && !suspected) {
+                            suspected = true
+                            journal.record("traffic_stall_suspected", "Исходящий трафик без ответа", mapOf(
+                                "node" to CoreApi.prettyName(current.name), "reason" to evaluation.reason,
+                            ))
+                        }
+                        val interval = when {
+                            suspected -> TRAFFIC_CONFIRM_INTERVAL_MS
+                            failures > 0 -> QUICK_RETRY_INTERVAL_MS
+                            else -> QUICK_PROBE_INTERVAL_MS
+                        }
+                        val routeChanged = api.currentNode() != current.name
+                        if (!routeChanged && now - lastProbeAt >= interval) {
+                            lastProbeAt = now
+                            if (api.probeSelectedQuorum()) {
+                                failures = 0
+                                suspected = false
+                                watchdog.reset()
+                                verified[current.id] = HotStandby(current, SystemClock.elapsedRealtime())
+                            } else failures++
+                        }
+                        val dead = failures >= if (suspected) TRAFFIC_FAILURES_BEFORE_SWITCH else QUICK_FAILURES_BEFORE_RECHECK
+                        if (routeChanged || dead) {
+                            report?.cancel()
+                            report = null
+                            if (dead) reputation.recordFailure(current.id)
+                            verified.remove(current.id)
+                            if (dead) launch { runCatching { api.closeConnectionsThrough(current.name) } }
+                            if (manual) message = "Ручной сервер недоступен. Включён автовыбор."
+                            manual = false
+                            selected = null
+                            unavailableSince = now
+                            checked = 0
+                            beginSearchNow()
+                            journal.record("traffic_stall_confirmed", "Подбираем резервный сервер", mapOf(
+                                "node" to CoreApi.prettyName(current.name), "route_changed" to routeChanged,
+                            ))
+                        }
+                    }
+
+                    when (val id = choice) {
+                        null -> Unit
+                        VpnState.AUTO -> {
+                            manual = false
+                            message = "Автовыбор включён"
+                        }
+                        else -> {
+                            message = null
+                            val target = verified[id]?.takeIf { now - it.checkedAt < VERIFIED_FRESH_MS }
+                            if (target == null) {
+                                message = "Проверка устарела. Выберите другой сервер."
+                            } else if (selected?.id == id) {
+                                manual = true
+                            } else {
+                                publishDirectory(id)
+                                val delayMs = api.probeCandidate(target.candidate, SECOND_DESTINATION)
+                                    ?: api.probeCandidate(target.candidate, 0)
+                                ensureActive()
+                                if (network == networkKey() && delayMs != null) {
+                                    val candidate = target.candidate.copy(delayMs = delayMs)
+                                    val applied = runCatching { promote(candidate, true) }.isSuccess
+                                    if (applied) record(ProbeResult(candidate, delayMs))
+                                    else {
+                                        verified.remove(id)
+                                        message = "Сервер исчез из списка. Текущее соединение сохранено."
+                                    }
+                                } else {
+                                    if (network == networkKey()) record(ProbeResult(target.candidate, null))
+                                    message = "Сервер не ответил. Выберите другой."
+                                }
                             }
                         }
                     }
+
+                    if (selected == null) {
+                        val ordered = rankedCandidates(catalog, reputation, verified, attempted)
+                        connecting(
+                            if (ordered.isEmpty()) "Обновляем списки и ждём ответа от серверов"
+                            else "Проверяем серверы в текущей сети",
+                            checked,
+                        )
+                        val batch = ordered.take(STARTING_BATCH)
+                        attempted += batch.map { it.id }
+                        checked += batch.size
+                        val recent = reputation.recent().toSet() + verified.keys
+                        val results = probeBatch(api, batch, recent) { result ->
+                            if (network != networkKey()) return@probeBatch false
+                            if (selected != null || result.delayMs == null) return@probeBatch false
+                            val candidate = result.candidate.copy(delayMs = result.delayMs)
+                            val applied = runCatching { promote(candidate, false) }.isSuccess
+                            if (applied) {
+                                publishDirectory()
+                                VpnState.set(connectedStatus(candidate, null, verified.size, catalog.size, since))
+                                nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+                            }
+                            applied
+                        }
+                        if (network == networkKey()) results.forEach(::record)
+                        if (ordered.isEmpty()) {
+                            attempted.clear()
+                            catalogAt = 0L
+                        }
+                    } else if (scan == null && now >= nextScanAt) {
+                        val currentId = selected?.id
+                        val eligible = catalog.filter { it.id != currentId && it.id !in verified }
+                        val other = rankedCandidates(eligible, reputation, emptyMap(), attempted)
+                        val batch = other.take(STANDBY_BATCH)
+                        if (batch.isNotEmpty()) {
+                            attempted += batch.map { it.id }
+                            scan = async { probeBatch(api, batch) }
+                        } else {
+                            attempted.clear()
+                        }
+                        nextScanAt = now + if (verified.size < 3) INITIAL_SCAN_MS else STANDBY_SCAN_INTERVAL_MS
+                    }
+
+                    publishDirectory()
+                    selected?.let { candidate ->
+                        val services = report?.takeIf { it.isCompleted }?.await()
+                        VpnState.set(connectedStatus(candidate, services, VpnState.directory.value.servers.size, catalog.size, since))
+                        nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+                    }
+                    errors = 0
+                    if (selected == null && now - unavailableSince >= RECOVERY_TIMEOUT_MS) {
+                        journal.record("recovery", "Обновляем ядро и списки: ни один сервер не ответил")
+                        requestRecovery(repo)
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errors++
+                    Log.w(TAG, "monitor", e)
+                    if (unavailableSince == 0L) unavailableSince = SystemClock.elapsedRealtime()
+                    if (errors >= 2) {
+                        if (selected != null) beginSearchNow()
+                        selected = null
+                        connecting("Проверяем состояние туннеля")
+                        journal.record("monitor_error", "Ошибка контроля соединения", mapOf("error" to e.toString()))
+                    }
+                    if (SystemClock.elapsedRealtime() - unavailableSince >= RECOVERY_TIMEOUT_MS) {
+                        requestRecovery(repo)
+                        break
+                    }
                 }
-                if (!ready && failedSelectionRounds >= 2 && now - unavailableSince >= RECOVERY_TIMEOUT_MS) {
-                    journal.record("recovery", "Перезапуск ядра: рабочий сервер не найден")
-                    requestRecovery(repo)
-                    return
+                val pause = when {
+                    selected != null -> 1_800L
+                    catalogAt == 0L -> 3_000L
+                    else -> 150L
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                pollFailures++
-                Log.w(TAG, "status poll: $e")
-                journal.record("monitor_error", "Ошибка контроля соединения", mapOf("error" to e.toString()))
-                val now = SystemClock.elapsedRealtime()
-                if (unavailableSince == 0L) unavailableSince = now
-                if (pollFailures >= 2) {
-                    since = null
-                    selected = null
-                    trafficSuspicion = false
-                    trafficWatchdog.reset()
-                    searchStartedAt = ensureSearchStartedAt()
-                    lastProgress = ConnectionProgress(
-                        stage = ConnectionStage.CHECKING_SERVERS,
-                        detail = "Проверяем состояние туннеля",
-                        startedAt = searchStartedAt,
-                    )
-                    VpnState.set(VpnStatus.Connecting(lastProgress))
-                    nm.notify(
-                        NOTIFICATION_ID,
-                        notification(getString(R.string.app_name), "Проверяем соединение…"),
-                    )
-                }
-                if (pollFailures >= 2 && now - unavailableSince >= RECOVERY_TIMEOUT_MS) {
-                    requestRecovery(repo)
-                    return
-                }
+                choice = withTimeoutOrNull(pause) { VpnState.choices.receive() }
             }
-            delay(if (VpnState.status.value.let { it is VpnStatus.Connected && it.node != null }) 5_000L else 1_500L)
+            scan?.cancel()
+            report?.cancel()
         }
+
+    private data class HotStandby(val candidate: CoreApi.Candidate, val checkedAt: Long)
+    private data class ProbeResult(val candidate: CoreApi.Candidate, val delayMs: Int?)
+
+    private suspend fun probeBatch(
+        api: CoreApi,
+        candidates: List<CoreApi.Candidate>,
+        preferred: Set<String> = emptySet(),
+        onResult: (ProbeResult) -> Boolean = { false },
+    ): List<ProbeResult> = coroutineScope {
+        val finished = Channel<ProbeResult>(candidates.size)
+        val jobs = candidates.mapIndexed { index, candidate ->
+            launch {
+                val first = index % 2
+                val delayMs = api.probeCandidate(candidate, first)
+                    ?: if (candidate.id in preferred) api.probeCandidate(candidate, 1 - first) else null
+                finished.send(ProbeResult(candidate, delayMs))
+            }
+        }
+        val results = mutableListOf<ProbeResult>()
+        try {
+            for (ignored in candidates.indices) {
+                val result = finished.receive()
+                results += result
+                if (onResult(result)) break
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            finished.cancel()
+        }
+        results
     }
 
-    private data class Selection(
-        val candidate: CoreApi.Candidate,
-        val report: ServiceHealthChecker.Report,
-    )
+    private fun rankedCandidates(
+        catalog: List<CoreApi.Candidate>,
+        reputation: NodeReputation,
+        verified: Map<String, HotStandby>,
+        attempted: Set<String>,
+    ): List<CoreApi.Candidate> {
+        val valid = catalog.filterNot { it.id in attempted || reputation.isCoolingDown(it.id) }
+        val preferred = (reputation.recent() + verified.values
+            .filter { SystemClock.elapsedRealtime() - it.checkedAt < VERIFIED_FRESH_MS }
+            .sortedBy { it.candidate.delayMs }.take(2).map { it.candidate.id }).distinct()
+        val byId = valid.associateBy { it.id }
+        val priority = preferred.mapNotNull(byId::get)
+        val (primary, fallback) = valid.filterNot { it.id in preferred }
+            .partition { it.pool == 0 && it.provider != "ru_vless_full" }
+        val reserve = fallback
+            .groupBy { it.provider }
+            .values.map { ArrayDeque(it) }
+        val order = priority.toMutableList()
+        order += primary.take(STARTING_BATCH)
+        val remainingPrimary = ArrayDeque(primary.drop(STARTING_BATCH))
+        while (remainingPrimary.isNotEmpty() || reserve.any { it.isNotEmpty() }) {
+            repeat(2) { remainingPrimary.removeFirstOrNull()?.let(order::add) }
+            reserve.forEach { it.removeFirstOrNull()?.let(order::add) }
+        }
+        return order
+    }
 
-    private data class HotStandby(
-        val candidate: CoreApi.Candidate,
-        val checkedAt: Long,
-    )
+    private fun networkKey(): String {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        // The service app itself is excluded from the VPN, so use its active upstream.
+        val active = manager.activeNetwork
+        val capabilities = active?.let(manager::getNetworkCapabilities)
+        val kind = when {
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
+            else -> "network"
+        }
+        return "${kind}_${active?.networkHandle ?: 0L}"
+    }
 
     private fun connectedStatus(
-        chosen: Selection,
-        alive: Int,
-        total: Int,
-        since: Long?,
-        progress: ConnectionProgress? = null,
+        candidate: CoreApi.Candidate, report: ServiceHealthChecker.Report?, alive: Int, total: Int, since: Long?,
     ) = VpnStatus.Connected(
-        node = CoreApi.prettyName(chosen.candidate.name),
-        delayMs = chosen.candidate.delayMs,
+        node = CoreApi.prettyName(candidate.name),
+        delayMs = candidate.delayMs,
         alive = alive,
         total = total,
-        serviceOk = chosen.report.okCount,
-        serviceTotal = chosen.report.total,
-        services = chosen.report.results.map {
-            ServiceAvailability(it.service, it.ok, it.latencyMs)
-        },
-        pool = poolName(chosen.candidate.pool),
+        serviceOk = report?.okCount ?: 0,
+        serviceTotal = 4,
+        services = report?.results.orEmpty().map { ServiceAvailability(it.service, it.ok, it.latencyMs) },
+        pool = poolName(candidate.pool),
         since = since,
-        progress = progress,
     )
-
-    private suspend fun findWorkingNode(
-        api: CoreApi,
-        providers: Set<String>,
-        reputation: NodeReputation,
-        checker: ServiceHealthChecker,
-        preferred: String?,
-        standbyIds: List<String>,
-        startedAt: Long,
-        alive: Int,
-        total: Int,
-        onProgress: (ConnectionProgress) -> Unit,
-    ): Selection? {
-        val all = api.candidates(providers)
-        val available = all.filterNot { reputation.isCoolingDown(it.id) }
-        val standbyRanks = standbyIds.withIndex().associate { it.value to it.index }
-        val ordered = available.sortedWith(
-            compareBy<CoreApi.Candidate> {
-                when {
-                    it.name == preferred -> -1
-                    it.id in standbyRanks -> standbyRanks.getValue(it.id)
-                    else -> Int.MAX_VALUE
-                }
-            }
-                .thenBy { reputation.penalty(it.id) }
-                .thenBy { it.pool }
-                .thenBy { it.delayMs },
-        )
-        val candidates = ordered.take(MAX_SERVICE_CANDIDATES)
-        for ((index, candidate) in candidates.withIndex()) {
-            currentCoroutineContext().ensureActive()
-            val pretty = CoreApi.prettyName(candidate.name)
-            onProgress(
-                ConnectionProgress(
-                    stage = ConnectionStage.CHECKING_SERVERS,
-                    detail = "Выбираем сервер ${index + 1} из ${candidates.size}",
-                    startedAt = startedAt,
-                    candidateIndex = index + 1,
-                    candidateTotal = candidates.size,
-                    alive = alive,
-                    total = total,
-                    node = pretty,
-                )
-            )
-            try {
-                api.selectNode(candidate.name)
-            } catch (e: Exception) {
-                journal.record("node_select_error", "Не удалось выбрать сервер", mapOf("node" to CoreApi.prettyName(candidate.name), "error" to e.toString()))
-                continue
-            }
-            delay(350L)
-            val report = runCatching {
-                checker.check { completed ->
-                    onProgress(
-                        ConnectionProgress(
-                            stage = ConnectionStage.CHECKING_SERVICES,
-                            detail = "Проверяем сервисы через $pretty",
-                            startedAt = startedAt,
-                            candidateIndex = index + 1,
-                            candidateTotal = candidates.size,
-                            alive = alive,
-                            total = total,
-                            node = pretty,
-                            services = completed.map {
-                                ServiceAvailability(it.service, it.ok, it.latencyMs)
-                            },
-                        )
-                    )
-                }
-            }
-                .onFailure { Log.w(TAG, "service check ${candidate.name}: $it") }
-                .getOrNull()
-                ?: ServiceHealthChecker.Report(emptyList())
-            journal.record(
-                "service_probe",
-                if (report.usable) "Сервер прошёл проверку сервисов" else "Сервер не прошёл проверку сервисов",
-                mapOf(
-                    "node" to CoreApi.prettyName(candidate.name),
-                    "provider" to candidate.provider,
-                    "pool" to poolName(candidate.pool),
-                    "latency" to candidate.delayMs,
-                    "result" to report.compact(),
-                ),
-            )
-            if (report.usable) {
-                reputation.recordSuccess(candidate.id)
-                return Selection(candidate, report)
-            }
-            val cooldown = reputation.recordFailure(candidate.id)
-            journal.record(
-                "node_cooldown",
-                "Нерабочий сервер временно исключён",
-                mapOf("node" to CoreApi.prettyName(candidate.name), "minutes" to cooldown / 60_000),
-            )
-            onProgress(
-                ConnectionProgress(
-                    stage = ConnectionStage.TRYING_NEXT,
-                    detail = if (index + 1 < candidates.size)
-                        "$pretty не подошёл — пробуем следующий"
-                    else
-                        "Подходящий сервер пока не найден",
-                    startedAt = startedAt,
-                    candidateIndex = index + 1,
-                    candidateTotal = candidates.size,
-                    alive = alive,
-                    total = total,
-                    node = pretty,
-                    services = report.results.map {
-                        ServiceAvailability(it.service, it.ok, it.latencyMs)
-                    },
-                )
-            )
-        }
-        return null
-    }
 
     private fun poolName(pool: Int): String = when (pool) {
         0 -> "обычный"
@@ -629,79 +580,10 @@ class ButoneVpnService : VpnService() {
         else -> "резервный"
     }
 
-    private fun ensureSearchStartedAt(): Long {
-        val existing = searchStartedAtMs
-        if (existing > 0L) return existing
-        return System.currentTimeMillis().also { searchStartedAtMs = it }
-    }
+    private fun ensureSearchStartedAt(): Long =
+        searchStartedAtMs.takeIf { it > 0L } ?: beginSearchNow()
 
-    private fun beginSearchNow(): Long = System.currentTimeMillis().also { searchStartedAtMs = it }
-
-    private fun freshStandbyIds(): List<String> {
-        val cutoff = SystemClock.elapsedRealtime() - STANDBY_FRESH_MS
-        return hotStandbys.filter { it.checkedAt >= cutoff }.map { it.candidate.id }
-    }
-
-    /**
-     * Keep two recently proven candidates ready without touching AUTO. A scan
-     * runs outside the monitor loop, tests only a small shortlist, and never
-     * changes the user's active route.
-     */
-    private fun scheduleStandbyScan(
-        api: CoreApi,
-        providers: Set<String>,
-        reputation: NodeReputation,
-        current: Selection,
-    ) {
-        val now = SystemClock.elapsedRealtime()
-        if (standbyJob?.isActive == true || now - lastStandbyScanAt < STANDBY_SCAN_INTERVAL_MS) return
-        lastStandbyScanAt = now
-        standbyJob = scope.launch {
-            standbyScanActive = true
-            try {
-                val candidates = api.candidates(providers)
-                    .asSequence()
-                    .filter { it.id != current.candidate.id }
-                    .filterNot { reputation.isCoolingDown(it.id) }
-                    .sortedWith(
-                        compareBy<CoreApi.Candidate> { it.provider == current.candidate.provider }
-                            .thenBy { reputation.penalty(it.id) }
-                            .thenBy { it.pool }
-                            .thenBy { it.delayMs }
-                    )
-                    .take(MAX_STANDBY_SCAN_CANDIDATES)
-                    .toList()
-                val verified = mutableListOf<HotStandby>()
-                for (candidate in candidates) {
-                    currentCoroutineContext().ensureActive()
-                    if (runCatching { api.probeCandidate(candidate) }.getOrDefault(false)) {
-                        verified += HotStandby(candidate, SystemClock.elapsedRealtime())
-                        if (verified.size >= HOT_STANDBY_COUNT) break
-                    }
-                }
-                val oldIds = freshStandbyIds()
-                hotStandbys = verified
-                val newIds = verified.map { it.candidate.id }
-                if (newIds != oldIds) {
-                    journal.record(
-                        "standby_ready",
-                        "Резервные серверы проверены в фоне",
-                        mapOf(
-                            "count" to verified.size,
-                            "nodes" to verified.joinToString("; ") { CoreApi.prettyName(it.candidate.name) },
-                        ),
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "standby scan: $e")
-            } finally {
-                standbyScanActive = false
-                standbyJob = null
-            }
-        }
-    }
+    private fun beginSearchNow(): Long = SystemClock.elapsedRealtime().also { searchStartedAtMs = it }
 
     /** Restarts only Mihomo while retaining Android's VPN permission and TUN. */
     private fun requestRecovery(repo: SubscriptionRepository) {
@@ -718,13 +600,9 @@ class ButoneVpnService : VpnService() {
                 if (tun == null) return@withLock
                 monitorJob?.cancel()
                 refreshJob?.cancel()
-                standbyJob?.cancel()
                 monitorJob = null
                 refreshJob = null
-                standbyJob = null
-                standbyScanActive = false
-                hotStandbys = emptyList()
-                lastStandbyScanAt = 0L
+                VpnState.resetDirectory()
                 runCatching { if (Core.isRunning()) Core.stop() }
                     .onFailure { Log.w(TAG, "core stop before recovery", it) }
                 VpnState.apiSecret = null
@@ -772,7 +650,7 @@ class ButoneVpnService : VpnService() {
     ) {
         delay(15_000L) // let the first node selection settle
         while (currentCoroutineContext().isActive) {
-            val proxyReady = runCatching { api.probeSelected() > 0 }.getOrDefault(false)
+            val proxyReady = VpnState.status.value is VpnStatus.Connected
             if (proxyReady) {
                 if (!repo.refreshCatalog(ConfigBuilder.MIXED_PORT)) repo.refreshCatalog(null)
             } else {
@@ -780,7 +658,7 @@ class ButoneVpnService : VpnService() {
             }
             for (source in repo.staleSources()) {
                 currentCoroutineContext().ensureActive()
-                val proxyReady = runCatching { api.probeSelected() > 0 }.getOrDefault(false)
+                val proxyReady = VpnState.status.value is VpnStatus.Connected
                 val update = if (proxyReady) {
                     repo.download(source, proxyPort = ConfigBuilder.MIXED_PORT)
                         ?: repo.download(source, proxyPort = null)
@@ -853,16 +731,18 @@ class ButoneVpnService : VpnService() {
         private const val TAG = "ButoneVpn"
         private const val NOTIFICATION_ID = 1
         private const val RECOVERY_TIMEOUT_MS = 3 * 60_000L
-        private const val QUICK_PROBE_INTERVAL_MS = 5 * 60_000L
-        private const val QUICK_RETRY_INTERVAL_MS = 30_000L
-        private const val TRAFFIC_CONFIRM_INTERVAL_MS = 10_000L
+        private const val QUICK_PROBE_INTERVAL_MS = 45_000L
+        private const val QUICK_RETRY_INTERVAL_MS = 5_000L
+        private const val TRAFFIC_CONFIRM_INTERVAL_MS = 3_000L
         private const val QUICK_FAILURES_BEFORE_RECHECK = 3
         private const val TRAFFIC_FAILURES_BEFORE_SWITCH = 2
-        private const val MAX_SERVICE_CANDIDATES = 8
-        private const val HOT_STANDBY_COUNT = 2
-        private const val MAX_STANDBY_SCAN_CANDIDATES = 6
-        private const val STANDBY_SCAN_INTERVAL_MS = 3 * 60_000L
-        private const val STANDBY_FRESH_MS = 5 * 60_000L
+        private const val STARTING_BATCH = 4
+        private const val STANDBY_BATCH = 3
+        private const val SECOND_DESTINATION = 1
+        private const val INITIAL_SCAN_MS = 3_000L
+        private const val STANDBY_SCAN_INTERVAL_MS = 18_000L
+        private const val VERIFIED_FRESH_MS = 4 * 60_000L
+        private const val CATALOG_POLL_MS = 30_000L
         private const val REFRESH_RETRY_MS = 30 * 60 * 1000L
         const val ACTION_START = "app.butone.vpn.START"
         const val ACTION_STOP = "app.butone.vpn.STOP"

@@ -1,21 +1,15 @@
 package app.butone.vpn.vpn
 
+import kotlinx.coroutines.async
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 /** Minimal client for Mihomo's REST controller on 127.0.0.1. */
 class CoreApi(private val secret: String) {
-
-    data class Status(
-        val node: String?,
-        val delayMs: Int?,
-        val currentAlive: Boolean,
-        val alive: Int,
-        val total: Int,
-    )
 
     data class Candidate(
         val name: String,
@@ -25,7 +19,7 @@ class CoreApi(private val secret: String) {
         val pool: Int,
     ) {
         /** Stable identity for reputation; display names can be identical across sources. */
-        val id: String get() = "$provider|$name"
+        val id: String get() = PROFILE_SUFFIX.find(name)?.groupValues?.get(1) ?: "$provider|$name"
     }
 
     data class TrafficSnapshot(
@@ -36,54 +30,30 @@ class CoreApi(private val secret: String) {
         val stalledDnsConnections: Int,
     )
 
-    private data class ProviderSnapshot(
-        val candidates: List<Candidate>,
-        val total: Int,
-    )
-
-    /** [providerNames]: our subscription providers (Mihomo also lists a built-in "default"). */
-    fun status(providerNames: Set<String>): Status {
+    fun currentNode(): String? {
         val group = JSONObject(get("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}"))
-        val now = group.optString("now").ifEmpty { null }
-        val snapshot = providerSnapshot(providerNames)
-        val current = snapshot.candidates.firstOrNull { it.name == now }
-        return Status(
-            node = now,
-            delayMs = current?.delayMs,
-            currentAlive = current != null,
-            alive = snapshot.candidates.size,
-            total = snapshot.total,
-        )
+        return group.optString("now").ifEmpty { null }
     }
 
-    /** Fresh Mihomo measurements, sorted by pool first and latency second. */
-    fun candidates(providerNames: Set<String>): List<Candidate> = providerSnapshot(providerNames).candidates
-
-    private fun providerSnapshot(providerNames: Set<String>): ProviderSnapshot {
+    /** All unique candidates, including ones not yet tested on this connection. */
+    fun candidates(providerNames: Set<String>): List<Candidate> {
         val result = linkedMapOf<String, Candidate>()
-        var total = 0
         val providers = JSONObject(get("/providers/proxies")).getJSONObject("providers")
         for (key in providers.keys()) {
             if (key !in providerNames) continue
             val proxies = providers.getJSONObject(key).optJSONArray("proxies") ?: continue
             for (i in 0 until proxies.length()) {
-                total++
                 val proxy = proxies.getJSONObject(i)
-                val delay = lastDelay(proxy) ?: 0
-                val alive = delay > 0 && (!proxy.has("alive") || proxy.optBoolean("alive"))
-                if (!alive) continue
                 val name = proxy.optString("name")
-                val candidate = Candidate(name, key, delay, pool(key, name))
-                val previous = result[name]
-                if (previous == null || candidate.delayMs < previous.delayMs) {
-                    result[name] = candidate
+                if (name.isBlank()) continue
+                val candidate = Candidate(name, key, lastDelay(proxy) ?: 0, pool(key, name))
+                val previous = result[candidate.id]
+                if (previous == null || sourcePriority(candidate.provider) < sourcePriority(previous.provider)) {
+                    result[candidate.id] = candidate
                 }
             }
         }
-        return ProviderSnapshot(
-            candidates = result.values.sortedWith(compareBy<Candidate> { it.pool }.thenBy { it.delayMs }),
-            total = total,
-        )
+        return result.values.toList()
     }
 
     /** Selects the exact provider node in our selector group. */
@@ -96,58 +66,28 @@ class CoreApi(private val secret: String) {
     }
 
     /** Performs a fresh request through the currently selected outbound. */
-    fun probeSelected(): Int {
-        var lastError: Exception? = null
-        for (url in PROBE_URLS) {
-            try {
-                val path = "/proxies/${enc(ConfigBuilder.AUTO_GROUP)}/delay" +
-                    "?url=${enc(url)}&timeout=5000&expected=204"
-                return JSONObject(get(path)).getInt("delay")
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw lastError ?: IOException("all connectivity probes failed")
-    }
-
     /**
      * A single captive-portal URL can fail while the tunnel is healthy. Require
      * independent destinations before treating the selected path as alive.
      */
-    fun probeSelectedQuorum(required: Int = 2): Boolean {
-        var successes = 0
-        for (url in PROBE_URLS) {
-            try {
+    suspend fun probeSelectedQuorum(): Boolean = kotlinx.coroutines.coroutineScope {
+        PROBE_URLS.map { url ->
+            async {
                 val path = "/proxies/${enc(ConfigBuilder.AUTO_GROUP)}/delay" +
-                    "?url=${enc(url)}&timeout=5000&expected=204"
-                if (JSONObject(get(path)).getInt("delay") > 0) successes++
-                if (successes >= required) return true
-            } catch (_: Exception) {
-                // A quorum deliberately tolerates one failed destination.
+                    "?url=${enc(url)}&timeout=2500&expected=204"
+                runCatching { JSONObject(get(path, 3500)).getInt("delay") > 0 }.getOrDefault(false)
             }
-        }
-        return false
+        }.count { it.await() } >= 2
     }
 
     /** Tests a provider-owned node without changing the user's AUTO selector. */
-    fun probeCandidate(candidate: Candidate, required: Int = 2): Boolean {
-        var successes = 0
-        for (url in PROBE_URLS) {
-            try {
-                val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}/healthcheck" +
-                    "?url=${enc(url)}&timeout=5000"
-                if (JSONObject(get(path)).getInt("delay") > 0) successes++
-                if (successes >= required) return true
-            } catch (_: Exception) {
-                // The node can disappear during a provider refresh; just skip it.
-            }
-        }
-        return false
-    }
-
-    /** Triggers a fresh check of every node in a provider so AUTO can switch away. */
-    fun healthCheckProvider(name: String) {
-        get("/providers/proxies/${enc(name)}/healthcheck")
+    fun probeCandidate(candidate: Candidate, destination: Int): Int? {
+        val url = PROBE_URLS[destination % PROBE_URLS.size]
+        val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}/healthcheck" +
+            "?url=${enc(url)}&timeout=2200&expected=204"
+        return runCatching {
+            JSONObject(get(path, 3200)).getInt("delay").takeIf { it > 0 }
+        }.getOrNull()
     }
 
     /** Raw /connections: totals plus every live connection with its inbound type and chain. */
@@ -222,7 +162,7 @@ class CoreApi(private val secret: String) {
         return closed
     }
 
-    /** Makes a file provider re-read its file, then re-tests its nodes. */
+    /** Makes a file provider re-read its file. */
     fun reloadProvider(name: String) {
         request("PUT", "/providers/proxies/${enc(name)}")
     }
@@ -233,14 +173,14 @@ class CoreApi(private val secret: String) {
         return history.getJSONObject(history.length() - 1).optInt("delay", 0)
     }
 
-    private fun get(path: String) = request("GET", path)
+    private fun get(path: String, timeoutMs: Int = 5000) = request("GET", path, timeoutMs = timeoutMs)
 
-    private fun request(method: String, path: String, body: String? = null): String {
+    private fun request(method: String, path: String, body: String? = null, timeoutMs: Int = 5000): String {
         val conn = URL("http://127.0.0.1:${ConfigBuilder.CONTROLLER_PORT}$path")
             .openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 2_000
-        conn.readTimeout = 15_000
+        conn.readTimeout = timeoutMs
         conn.setRequestProperty("Authorization", "Bearer $secret")
         if (body != null) {
             conn.doOutput = true
@@ -272,6 +212,25 @@ class CoreApi(private val secret: String) {
         value.codePoints().anyMatch { it in 0x1F1E6..0x1F1FF }
 
     companion object {
+        private val PROFILE_SUFFIX = Regex(" \\[#([0-9a-f]{24})]$")
+        private val FLAG = Regex("[\\x{1F1E6}-\\x{1F1FF}]{2}")
+
+        private fun sourcePriority(provider: String) = when (provider) {
+            "ru_mobile" -> 0
+            "ru_other" -> 1
+            "ru_white" -> 2
+            "ru_vless_full" -> 3
+            "global_reserve" -> 4
+            else -> 5
+        }
+
+        fun country(raw: String): String {
+            val flag = FLAG.find(raw)?.value ?: return "Без страны"
+            val iso = flag.codePoints().toArray().map { ('A'.code + it - 0x1F1E6).toChar() }.joinToString("")
+            return Locale("", iso).getDisplayCountry(Locale("ru")).takeUnless { it.isBlank() || it == iso }
+                ?: "Без страны"
+        }
+
         private val PROBE_URLS = listOf(
             "https://www.gstatic.com/generate_204",
             "https://cp.cloudflare.com/generate_204",
@@ -285,7 +244,7 @@ class CoreApi(private val secret: String) {
 
         /** "Igareck Node 001 | 🇫🇮 Finland， Helsinki | [BL]" -> "🇫🇮 Finland, Helsinki" */
         fun prettyName(raw: String): String {
-            val withoutProvider = raw.replace(Regex("^\\[[^]]+]\\s*"), "")
+            val withoutProvider = raw.replace(Regex("^\\[[^]]+]\\s*"), "").replace(PROFILE_SUFFIX, "")
             val parts = withoutProvider.split("|").map { it.trim() }.filter { it.isNotEmpty() }
             val name = if (parts.size >= 2) parts[1] else withoutProvider
             return name.replace("，", ", ").replace(Regex("\\s+"), " ").take(40)

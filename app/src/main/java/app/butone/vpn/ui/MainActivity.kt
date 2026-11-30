@@ -24,14 +24,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import app.butone.vpn.ads.createAds
 import app.butone.vpn.vpn.ButoneVpnService
 import app.butone.vpn.vpn.VpnDisclosureConsent
 import app.butone.vpn.vpn.VpnState
@@ -69,25 +67,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("app", Context.MODE_PRIVATE)
-        val ads = createAds(this)
-
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Palette.Green)) {
                 var showDisclosure by remember { mutableStateOf(false) }
-                var triedVpn by remember { mutableStateOf(prefs.getBoolean("vpn_connected_once", false)) }
+                var showServers by remember { mutableStateOf(false) }
                 var showReport by remember { mutableStateOf(false) }
                 var report by remember { mutableStateOf<Diagnostics.GeneratedReport?>(null) }
                 var reportDays by remember { mutableStateOf<Int?>(7) }
                 val scope = rememberCoroutineScope()
                 val status by VpnState.status.collectAsStateWithLifecycle()
-                LaunchedEffect(status, triedVpn) {
-                    val current = status
-                    if (!triedVpn && current is VpnStatus.Connected && current.node != null) {
-                        prefs.edit().putBoolean("vpn_connected_once", true).apply()
-                        triedVpn = true
-                    }
-                }
 
                 MainScreen(
                     status = status,
@@ -103,11 +91,12 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     footer = {
+                        TextButton(onClick = { showServers = true }) { Text("Серверы") }
                         TextButton(onClick = ::openPrivacy) { Text("Конфиденциальность") }
-                        ads.PrivacyOptions()
-                        ads.Content(triedVpn && status == VpnStatus.Disconnected && !showDisclosure && !showReport)
                     },
                 )
+
+                if (showServers) ServerPicker(status) { showServers = false }
 
                 if (showReport) {
                     ReportDialog(
