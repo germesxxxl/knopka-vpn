@@ -36,9 +36,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -279,6 +283,9 @@ private fun PowerButton(phase: Phase, progress: ConnectionProgress?, onToggle: (
 
 @Composable
 private fun Info(phase: Phase, status: VpnStatus) {
+    val liveProgress = progressOf(status)
+    var previousProgress by remember { mutableStateOf(liveProgress) }
+    SideEffect { if (liveProgress != null) previousProgress = liveProgress }
     Column(
         Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -289,15 +296,11 @@ private fun Info(phase: Phase, status: VpnStatus) {
                 Sub("Бесплатно · без регистрации")
             }
             Phase.Searching -> {
-                val progress = progressOf(status) ?: ConnectionProgress()
+                val progress = liveProgress ?: previousProgress ?: return@Column
                 Title(stageTitle(progress.stage))
                 Sub(progress.detail, maxWidth = true)
                 if (progress.candidateIndex > 0) {
                     Sub("Проверено в текущем поиске · ${progress.candidateIndex}")
-                } else if (progress.candidateTotal > 0) {
-                    Sub("Сервер ${progress.candidateIndex} из ${progress.candidateTotal}")
-                } else if (progress.total > 0) {
-                    Sub("Отвечают ${progress.alive} из ${progress.total} серверов")
                 }
                 ConnectionServiceGrid(progress.services)
                 SearchTimer(progress.startedAt)
@@ -387,7 +390,7 @@ private fun ConnectionServiceGrid(completed: List<ServiceAvailability>) {
 }
 
 @Composable
-internal fun SearchTimer(startedAt: Long) {
+internal fun SearchTimer(startedAt: Long) = key(startedAt) {
     val now by produceState(android.os.SystemClock.elapsedRealtime(), startedAt) {
         while (true) {
             value = android.os.SystemClock.elapsedRealtime()
@@ -397,10 +400,6 @@ internal fun SearchTimer(startedAt: Long) {
     val seconds = ((now - startedAt) / 1000).coerceAtLeast(0)
     Spacer(Modifier.height(8.dp))
     Text("Прошло ${seconds} с", color = Palette.TextDim, fontSize = 13.sp)
-    when {
-        seconds >= 45 -> Sub("Проверяем резервный пул — ничего нажимать не нужно", maxWidth = true)
-        seconds >= 20 -> Sub("Текущая сеть отклоняет часть маршрутов, поиск продолжается", maxWidth = true)
-    }
 }
 
 @Composable

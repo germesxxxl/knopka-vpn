@@ -50,6 +50,7 @@ class ButoneVpnService : VpnService() {
     private val lock = Mutex()
     /** Provider reloads and node selection must never race each other. */
     private val providerMutationLock = Mutex()
+    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
     private var tun: ParcelFileDescriptor? = null
     private var monitorJob: Job? = null
     private var refreshJob: Job? = null
@@ -190,6 +191,7 @@ class ButoneVpnService : VpnService() {
         )
 
         val names = sources.map { it.id }.toSet()
+        refreshRequests.tryReceive()
         monitorJob = scope.launch { monitor(repo, CoreApi(secret), names) }
         refreshJob = scope.launch { refreshSubscriptions(repo, CoreApi(secret), names) }
     }
@@ -213,6 +215,7 @@ class ButoneVpnService : VpnService() {
             var errors = 0
             var unavailableSince = SystemClock.elapsedRealtime()
             var nextScanAt = 0L
+            var lastSearchRefreshAt = 0L
             var catalog = emptyList<CoreApi.Candidate>()
             var catalogAt = 0L
             val attempted = mutableSetOf<String>()
@@ -259,14 +262,18 @@ class ButoneVpnService : VpnService() {
             fun promote(candidate: CoreApi.Candidate, byUser: Boolean) {
                 api.selectNode(candidate.name)
                 val old = selected
+                val searchTime = searchStartedAtMs.takeIf { it > 0L }
+                    ?.let { SystemClock.elapsedRealtime() - it }
                 selected = candidate
                 manual = byUser
                 report?.cancel()
                 report = async {
                     checker.check().also { result ->
-                        journal.record("service_probe", "Проверка четырёх сервисов", mapOf(
-                            "node" to CoreApi.prettyName(candidate.name), "result" to result.compact(),
-                        ))
+                        journal.record(
+                            "service_probe",
+                            if (result.usable) "Сервер прошёл проверку сервисов" else "Сервер не прошёл проверку сервисов",
+                            mapOf("node" to CoreApi.prettyName(candidate.name), "result" to result.compact()),
+                        )
                     }
                 }
                 reputation.remember(candidate.id)
@@ -284,7 +291,7 @@ class ButoneVpnService : VpnService() {
                 }
                 journal.record("vpn_ready", "Найден рабочий сервер", mapOf(
                     "node" to CoreApi.prettyName(candidate.name), "pool" to poolName(candidate.pool),
-                    "latency" to candidate.delayMs, "manual" to byUser,
+                    "latency" to candidate.delayMs, "manual" to byUser, "connect_ms" to searchTime,
                 ))
             }
 
@@ -320,6 +327,7 @@ class ButoneVpnService : VpnService() {
                     }
                     if (catalogAt == 0L || now - catalogAt >= CATALOG_POLL_MS) {
                         catalog = api.candidates(providers)
+                        ensureActive()
                         catalogAt = now
                         val configured = catalog.mapTo(hashSetOf()) { it.id }
                         verified.keys.retainAll(configured)
@@ -329,7 +337,7 @@ class ButoneVpnService : VpnService() {
                     val current = selected
                     if (current != null) {
                         val evaluation = runCatching {
-                            watchdog.observe(api.trafficSnapshot(current.name), now, false)
+                            watchdog.observe(api.trafficSnapshot(current.name), now)
                         }.getOrNull()
                         if (evaluation?.suspect == true && !suspected) {
                             suspected = true
@@ -432,6 +440,10 @@ class ButoneVpnService : VpnService() {
                         if (ordered.isEmpty()) {
                             attempted.clear()
                             catalogAt = 0L
+                            if (lastSearchRefreshAt == 0L || now - lastSearchRefreshAt >= SEARCH_REFRESH_INTERVAL_MS) {
+                                lastSearchRefreshAt = now
+                                refreshRequests.trySend(Unit)
+                            }
                         }
                     } else if (scan == null && now >= nextScanAt) {
                         val currentId = selected?.id
@@ -447,6 +459,7 @@ class ButoneVpnService : VpnService() {
                         nextScanAt = now + if (verified.size < 3) INITIAL_SCAN_MS else STANDBY_SCAN_INTERVAL_MS
                     }
 
+                    ensureActive()
                     publishDirectory()
                     selected?.let { candidate ->
                         val services = report?.takeIf { it.isCompleted }?.await()
@@ -526,9 +539,9 @@ class ButoneVpnService : VpnService() {
         attempted: Set<String>,
     ): List<CoreApi.Candidate> {
         val valid = catalog.filterNot { it.id in attempted || reputation.isCoolingDown(it.id) }
-        val preferred = (reputation.recent() + verified.values
+        val preferred = (verified.values
             .filter { SystemClock.elapsedRealtime() - it.checkedAt < VERIFIED_FRESH_MS }
-            .sortedBy { it.candidate.delayMs }.take(2).map { it.candidate.id }).distinct()
+            .sortedBy { it.candidate.delayMs }.take(2).map { it.candidate.id } + reputation.recent()).distinct()
         val byId = valid.associateBy { it.id }
         val priority = preferred.mapNotNull(byId::get)
         val (primary, fallback) = valid.filterNot { it.id in preferred }
@@ -656,7 +669,8 @@ class ButoneVpnService : VpnService() {
             } else {
                 if (!repo.refreshCatalog(null)) repo.refreshCatalog(ConfigBuilder.MIXED_PORT)
             }
-            for (source in repo.staleSources()) {
+            val maxAge = if (proxyReady) SubscriptionRepository.MAX_AGE_MS else SEARCH_REFRESH_AGE_MS
+            for (source in repo.staleSources(maxAge)) {
                 currentCoroutineContext().ensureActive()
                 val proxyReady = VpnState.status.value is VpnStatus.Connected
                 val update = if (proxyReady) {
@@ -695,7 +709,7 @@ class ButoneVpnService : VpnService() {
                     journal.record("source_update_error", "Не удалось применить список серверов", mapOf("provider" to source.id, "error" to e.toString()))
                 }
             }
-            delay(REFRESH_RETRY_MS)
+            withTimeoutOrNull(REFRESH_RETRY_MS) { refreshRequests.receive() }
         }
     }
 
@@ -743,6 +757,8 @@ class ButoneVpnService : VpnService() {
         private const val STANDBY_SCAN_INTERVAL_MS = 18_000L
         private const val VERIFIED_FRESH_MS = 4 * 60_000L
         private const val CATALOG_POLL_MS = 30_000L
+        private const val SEARCH_REFRESH_INTERVAL_MS = 2 * 60_000L
+        private const val SEARCH_REFRESH_AGE_MS = 15 * 60_000L
         private const val REFRESH_RETRY_MS = 30 * 60 * 1000L
         const val ACTION_START = "app.butone.vpn.START"
         const val ACTION_STOP = "app.butone.vpn.STOP"

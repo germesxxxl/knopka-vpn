@@ -13,24 +13,20 @@ internal class TrafficWatchdog {
     private var uploadedInWindow = 0L
     private var downloadedInWindow = 0L
 
-    fun observe(
-        snapshot: CoreApi.TrafficSnapshot,
-        now: Long,
-        ignoreSample: Boolean = false,
-    ): Evaluation {
+    fun observe(snapshot: CoreApi.TrafficSnapshot, now: Long): Evaluation {
         val before = previous
         previous = snapshot
-        if (before == null || ignoreSample) {
+        if (before == null) {
             resetWindow(now)
             return Evaluation(false)
         }
 
-        val uploaded = snapshot.uploadTotal - before.uploadTotal
-        val downloaded = snapshot.downloadTotal - before.downloadTotal
-        if (uploaded < 0L || downloaded < 0L) {
-            // The core restarted and its cumulative counters returned to zero.
-            resetWindow(now)
-            return Evaluation(false)
+        var uploaded = 0L
+        var downloaded = 0L
+        snapshot.proxied.forEach { (id, bytes) ->
+            val previousBytes = before.proxied[id]
+            uploaded += (bytes.upload - (previousBytes?.upload ?: 0)).coerceAtLeast(0)
+            downloaded += (bytes.download - (previousBytes?.download ?: 0)).coerceAtLeast(0)
         }
 
         if (windowStartedAt == 0L) windowStartedAt = now
@@ -49,8 +45,6 @@ internal class TrafficWatchdog {
             snapshot.uploadOnlyProxied >= MIN_UPLOAD_ONLY_CONNECTIONS ||
                 snapshot.stalledDnsConnections >= MIN_STALLED_DNS_CONNECTIONS
         val hasDemand = uploadedInWindow >= MIN_REQUEST_BYTES || strongPerConnectionSignal
-        // Root totals include DIRECT Russian traffic too. Do not let an active
-        // direct app hide several proxy connections that receive no bytes.
         val noUsefulResponse = downloadedInWindow < MIN_RESPONSE_BYTES || strongPerConnectionSignal
         val suspect = hasDemand && noUsefulResponse
         val reason = when {

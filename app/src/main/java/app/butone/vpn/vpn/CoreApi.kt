@@ -22,10 +22,10 @@ class CoreApi(private val secret: String) {
         val id: String get() = PROFILE_SUFFIX.find(name)?.groupValues?.get(1) ?: "$provider|$name"
     }
 
+    data class ConnectionBytes(val upload: Long, val download: Long)
+
     data class TrafficSnapshot(
-        val uploadTotal: Long,
-        val downloadTotal: Long,
-        val activeProxied: Int,
+        val proxied: Map<String, ConnectionBytes>,
         val uploadOnlyProxied: Int,
         val stalledDnsConnections: Int,
     )
@@ -72,35 +72,39 @@ class CoreApi(private val secret: String) {
      */
     suspend fun probeSelectedQuorum(): Boolean = kotlinx.coroutines.coroutineScope {
         PROBE_URLS.map { url ->
-            async {
-                val path = "/proxies/${enc(ConfigBuilder.AUTO_GROUP)}/delay" +
-                    "?url=${enc(url)}&timeout=2500&expected=204"
-                runCatching { JSONObject(get(path, 3500)).getInt("delay") > 0 }.getOrDefault(false)
-            }
+            async { measuredDelay("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}", "delay", url, 2500) != null }
         }.count { it.await() } >= 2
     }
 
     /** Tests a provider-owned node without changing the user's AUTO selector. */
     fun probeCandidate(candidate: Candidate, destination: Int): Int? {
         val url = PROBE_URLS[destination % PROBE_URLS.size]
-        val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}/healthcheck" +
-            "?url=${enc(url)}&timeout=2200&expected=204"
-        return runCatching {
-            JSONObject(get(path, 3200)).getInt("delay").takeIf { it > 0 }
-        }.getOrNull()
+        val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}"
+        return measuredDelay(path, "healthcheck", url, 2200)
     }
+
+    private fun measuredDelay(path: String, action: String, url: String, timeoutMs: Int): Int? =
+        runCatching {
+            val delay = JSONObject(get("$path/$action?url=${enc(url)}&timeout=$timeoutMs&expected=204", timeoutMs + 750))
+                .getInt("delay")
+            // Mihomo can return a delay on a status mismatch. Its per-URL
+            // state is what confirms the remote HTTPS response matched 204.
+            val verified = JSONObject(get(path, 1000)).optJSONObject("extra")
+                ?.optJSONObject(url)?.optBoolean("alive") == true
+            delay.takeIf { verified && it > 0 }
+        }.getOrNull()
 
     /** Raw /connections: totals plus every live connection with its inbound type and chain. */
     fun connections(): JSONObject = JSONObject(get("/connections"))
 
     /**
-     * Cumulative counters are monotonic for the core lifetime. Per-connection
-     * fields help diagnostics distinguish a quiet phone from an active black hole.
+     * Keep byte counters keyed by proxied connection so DIRECT traffic cannot
+     * mask an unresponsive tunnel.
      */
     fun trafficSnapshot(selectedNode: String? = null): TrafficSnapshot {
         val root = connections()
         val items = root.optJSONArray("connections")
-        var activeProxied = 0
+        val proxied = mutableMapOf<String, ConnectionBytes>()
         var uploadOnly = 0
         var stalledDns = 0
         if (items != null) {
@@ -118,9 +122,10 @@ class CoreApi(private val secret: String) {
                     }
                 }
                 if (!throughVpn) continue
-                activeProxied++
                 val uploaded = connection.optLong("upload")
                 val downloaded = connection.optLong("download")
+                val id = connection.optString("id")
+                if (id.isNotEmpty()) proxied[id] = ConnectionBytes(uploaded, downloaded)
                 if (uploaded > 0L && downloaded == 0L) {
                     uploadOnly++
                     val metadata = connection.optJSONObject("metadata")
@@ -130,9 +135,7 @@ class CoreApi(private val secret: String) {
             }
         }
         return TrafficSnapshot(
-            uploadTotal = root.optLong("uploadTotal"),
-            downloadTotal = root.optLong("downloadTotal"),
-            activeProxied = activeProxied,
+            proxied = proxied,
             uploadOnlyProxied = uploadOnly,
             stalledDnsConnections = stalledDns,
         )
@@ -164,7 +167,7 @@ class CoreApi(private val secret: String) {
 
     /** Makes a file provider re-read its file. */
     fun reloadProvider(name: String) {
-        request("PUT", "/providers/proxies/${enc(name)}")
+        request("PUT", "/providers/proxies/${enc(name)}", timeoutMs = 15_000)
     }
 
     private fun lastDelay(proxy: JSONObject): Int? {

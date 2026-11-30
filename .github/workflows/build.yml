@@ -126,6 +126,10 @@ jobs:
             app/build/deliverables/butone-phone-arm64.apk
           cp app/build/outputs/apk/tv/${{ steps.sign.outputs.dir }}/*universal*.apk \
             app/build/deliverables/butone-google-tv-universal.apk
+          signer="$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          for apk in app/build/deliverables/*.apk; do
+            "$signer" verify --print-certs "$apk"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
