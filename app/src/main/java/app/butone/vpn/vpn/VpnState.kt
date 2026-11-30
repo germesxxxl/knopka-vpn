@@ -58,10 +58,17 @@ sealed interface VpnStatus {
     data class Error(val message: String) : VpnStatus
 }
 
+data class ServerRegion(
+    val code: String,
+    val country: String,
+    val flag: String,
+)
+
 data class VerifiedServer(
     val id: String,
-    val name: String,
-    val country: String,
+    val region: ServerRegion,
+    val city: String?,
+    val displayCode: String,
     val delayMs: Int,
 )
 

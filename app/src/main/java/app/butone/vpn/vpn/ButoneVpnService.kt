@@ -227,9 +227,8 @@ class ButoneVpnService : VpnService() {
                 val cutoff = SystemClock.elapsedRealtime() - VERIFIED_FRESH_MS
                 verified.values.removeAll { it.checkedAt < cutoff && it.candidate.id != selected?.id }
                 VpnState.directoryState.value = ServerDirectory(
-                    servers = verified.values.filter { it.checkedAt >= cutoff }.map {
-                        with(it.candidate) { VerifiedServer(id, CoreApi.prettyName(name), CoreApi.country(name), delayMs) }
-                    },
+                    servers = verified.values.filter { it.checkedAt >= cutoff }
+                        .map { CoreApi.verifiedServer(it.candidate) },
                     selectedId = selected?.id,
                     manual = manual,
                     pendingId = pending,

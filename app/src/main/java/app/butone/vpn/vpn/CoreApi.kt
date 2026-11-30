@@ -217,6 +217,9 @@ class CoreApi(private val secret: String) {
     companion object {
         private val PROFILE_SUFFIX = Regex(" \\[#([0-9a-f]{24})]$")
         private val FLAG = Regex("[\\x{1F1E6}-\\x{1F1FF}]{2}")
+        private val COUNTRY_CODES = Locale.getISOCountries().toSet()
+        private val RUSSIAN = Locale.forLanguageTag("ru")
+        private val UNKNOWN_REGION = ServerRegion("", "Страна неизвестна", "🌐")
 
         private fun sourcePriority(provider: String) = when (provider) {
             "ru_mobile" -> 0
@@ -227,11 +230,30 @@ class CoreApi(private val secret: String) {
             else -> 5
         }
 
-        fun country(raw: String): String {
-            val flag = FLAG.find(raw)?.value ?: return "Без страны"
-            val iso = flag.codePoints().toArray().map { ('A'.code + it - 0x1F1E6).toChar() }.joinToString("")
-            return Locale("", iso).getDisplayCountry(Locale("ru")).takeUnless { it.isBlank() || it == iso }
-                ?: "Без страны"
+        fun verifiedServer(candidate: Candidate): VerifiedServer {
+            val flag = FLAG.find(candidate.name)
+            val iso = flag?.value?.codePoints()?.toArray()
+                ?.joinToString("") { ('A'.code + it - 0x1F1E6).toChar().toString() }
+                ?.takeIf { it in COUNTRY_CODES }
+            val region = if (flag != null && iso != null) {
+                ServerRegion(iso, Locale("", iso).getDisplayCountry(RUSSIAN), flag.value)
+            } else {
+                UNKNOWN_REGION
+            }
+            val city = flag?.takeIf { iso != null }?.let {
+                candidate.name.substring(it.range.last + 1)
+                    .replace(PROFILE_SUFFIX, "")
+                    .substringBefore('|')
+                    .replace('，', ',')
+                    .substringAfter(',', "")
+                    .trim()
+                    .take(42)
+                    .takeIf(String::isNotEmpty)
+            }
+            val fingerprint = PROFILE_SUFFIX.find(candidate.name)?.groupValues?.get(1)
+                ?: candidate.id.hashCode().toUInt().toString(16).padStart(8, '0')
+            val displayCode = "${region.code.ifEmpty { "SR" }}-${fingerprint.take(8).uppercase(Locale.ROOT)}"
+            return VerifiedServer(candidate.id, region, city, displayCode, candidate.delayMs)
         }
 
         private val PROBE_URLS = listOf(
