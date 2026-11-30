@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -9,6 +10,7 @@ internal sealed class VpnController : IAsyncDisposable
     private sealed record Selection(Candidate Candidate, IReadOnlyList<ServiceResult> Services);
     private sealed record Standby(Candidate Candidate, DateTimeOffset CheckedAt);
     private sealed record SourceDefinition(string Id, string[] Urls);
+    private static readonly TimeSpan VerificationAge = TimeSpan.FromMinutes(4);
 
     private static readonly SourceDefinition[] Sources =
     [
@@ -27,8 +29,9 @@ internal sealed class VpnController : IAsyncDisposable
     private readonly ServiceChecker _checker = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly SemaphoreSlim _mutation = new(1, 1);
+    private readonly SemaphoreSlim _route = new(1, 1);
     private readonly object _logSync = new();
-    private readonly Dictionary<string, (int Failures, int Penalty, DateTimeOffset Until)> _reputation = new();
+    private readonly ConcurrentDictionary<string, (int Failures, int Penalty, DateTimeOffset Until)> _reputation = new();
 
     private CancellationTokenSource? _session;
     private Process? _core;
@@ -37,12 +40,12 @@ internal sealed class VpnController : IAsyncDisposable
     private Task? _monitorTask;
     private Task? _standbyTask;
     private Task? _refreshTask;
-    private Selection? _selection;
-    private Standby[] _standbys = [];
-    private bool _standbyScanActive;
+    private volatile Selection? _selection;
+    private volatile Standby[] _standbys = [];
+    private volatile bool _manual;
     private DateTimeOffset _lastStandbyScan;
     private DateTimeOffset? _connectedAt;
-    private VpnSnapshot _state = VpnSnapshot.Off;
+    private volatile VpnSnapshot _state = VpnSnapshot.Off;
 
     public VpnController()
     {
@@ -57,6 +60,94 @@ internal sealed class VpnController : IAsyncDisposable
     public event Action<VpnSnapshot>? StateChanged;
     public VpnSnapshot State => _state;
     public string ReportPath => _journal.Path;
+
+    public ServerDirectory GetServerDirectory()
+    {
+        var phase = _state.Phase;
+        var current = _selection?.Candidate;
+        if (phase != VpnPhase.Connected || current is null)
+            return new ServerDirectory(phase, [], null, !_manual);
+        var servers = FreshStandbys()
+            .Select(standby => standby.Candidate)
+            .Prepend(current)
+            .DistinctBy(candidate => candidate.Id)
+            .Select(VerifiedServer.From)
+            .ToArray();
+        return new ServerDirectory(phase, servers, current.Id, !_manual);
+    }
+
+    public void UseAutomaticSelection() => _manual = false;
+
+    public async Task<string?> ChooseServerAsync(string id)
+    {
+        await _lifecycle.WaitAsync();
+        try
+        {
+            if (_session is null || _api is not { } api)
+                return "Включите VPN, чтобы выбрать сервер.";
+            var cancellationToken = _session.Token;
+            await _route.WaitAsync(cancellationToken);
+            try
+            {
+                await _mutation.WaitAsync(cancellationToken);
+                try
+                {
+                    if (_state.Phase != VpnPhase.Connected || _selection is not { } current)
+                        return "Дождитесь подключения и попробуйте ещё раз.";
+                    if (current.Candidate.Id == id)
+                    {
+                        _manual = true;
+                        return null;
+                    }
+                    var target = FreshStandbys().FirstOrDefault(item => item.Candidate.Id == id)?.Candidate;
+                    if (target is null)
+                        return "Проверка сервера устарела. Выберите другой.";
+                    var delay = await api.ProbeCandidateLatencyAsync(target, cancellationToken);
+                    if (delay is null)
+                    {
+                        RecordFailure(id);
+                        return "Сервер не отвечает. Текущее соединение сохранено.";
+                    }
+
+                    await api.SelectNodeAsync(target.Name, cancellationToken);
+                    var candidate = target with { DelayMs = delay.Value };
+                    var selection = new Selection(candidate, []);
+                    _selection = selection;
+                    _manual = true;
+                    RecordSuccess(id);
+                    PublishConnected(selection);
+                    _journal.Record("manual_server", "Выбран сервер вручную",
+                        new { node = CoreApi.PrettyName(candidate.Name), candidate.DelayMs });
+                    var services = await _checker.CheckAsync(_ => { }, cancellationToken);
+                    var checkedSelection = selection with { Services = services };
+                    _selection = checkedSelection;
+                    PublishConnected(checkedSelection);
+                    return null;
+                }
+                finally
+                {
+                    _mutation.Release();
+                }
+            }
+            finally
+            {
+                _route.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return "Выбор сервера отменён.";
+        }
+        catch (Exception error)
+        {
+            _journal.Record("manual_server_error", "Не удалось завершить проверку сервера", new { error = error.Message });
+            return "Не удалось завершить проверку сервера.";
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
 
     public async Task StartAsync()
     {
@@ -284,6 +375,7 @@ internal sealed class VpnController : IAsyncDisposable
         var lastProbe = DateTimeOffset.MinValue;
         var probeFailures = 0;
         var trafficSuspicion = false;
+        Selection? previous = null;
 
         try
         {
@@ -294,11 +386,24 @@ internal sealed class VpnController : IAsyncDisposable
                 var api = _api ?? throw new InvalidOperationException("Core API is unavailable");
                 var current = _selection ?? throw new InvalidOperationException("Рабочий сервер не выбран");
                 var now = DateTimeOffset.Now;
+                if (!ReferenceEquals(previous, current))
+                {
+                    previous = current;
+                    lastProbe = now;
+                    probeFailures = 0;
+                    trafficSuspicion = false;
+                    watchdog.Reset();
+                }
+                if ((_standbyTask is null || _standbyTask.IsCompleted) && now - _lastStandbyScan >= TimeSpan.FromSeconds(25))
+                {
+                    _lastStandbyScan = now;
+                    _standbyTask = Task.Run(() => ScanStandbysAsync(cancellationToken), cancellationToken);
+                }
 
                 try
                 {
                     var traffic = await api.TrafficAsync(current.Candidate.Name, cancellationToken);
-                    var evaluation = watchdog.Observe(traffic, now, _standbyScanActive);
+                    var evaluation = watchdog.Observe(traffic, now, ignoreSample: false);
                     if (evaluation.Suspect)
                     {
                         trafficSuspicion = true;
@@ -343,7 +448,7 @@ internal sealed class VpnController : IAsyncDisposable
                 }
 
                 var required = trafficSuspicion ? 2 : 3;
-                if (probeFailures >= required)
+                if (probeFailures >= required && ReferenceEquals(_selection, current))
                 {
                     await SwitchFromDeadNodeAsync(current, cancellationToken);
                     probeFailures = 0;
@@ -352,11 +457,6 @@ internal sealed class VpnController : IAsyncDisposable
                     watchdog.Reset();
                 }
 
-                if ((_standbyTask is null || _standbyTask.IsCompleted) && now - _lastStandbyScan >= TimeSpan.FromMinutes(3))
-                {
-                    _lastStandbyScan = now;
-                    _standbyTask = Task.Run(() => ScanStandbysAsync(cancellationToken), cancellationToken);
-                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -386,6 +486,20 @@ internal sealed class VpnController : IAsyncDisposable
 
     private async Task SwitchFromDeadNodeAsync(Selection failed, CancellationToken cancellationToken)
     {
+        await _route.WaitAsync(cancellationToken);
+        try
+        {
+            if (ReferenceEquals(_selection, failed))
+                await ReplaceFailedRouteAsync(failed, cancellationToken);
+        }
+        finally
+        {
+            _route.Release();
+        }
+    }
+
+    private async Task ReplaceFailedRouteAsync(Selection failed, CancellationToken cancellationToken)
+    {
         var api = _api;
         if (api is null) return;
         var failedName = CoreApi.PrettyName(failed.Candidate.Name);
@@ -394,8 +508,8 @@ internal sealed class VpnController : IAsyncDisposable
         _journal.Record("traffic_stall_confirmed", "Сервер перестал передавать ответы", new { node = failedName, closed });
         Publish(new VpnSnapshot(VpnPhase.Reconnecting, "Переключаем сервер", $"{failedName} перестал отвечать"));
 
-        var preferred = _standbys
-            .Where(item => DateTimeOffset.Now - item.CheckedAt < TimeSpan.FromMinutes(5))
+        var preferred = FreshStandbys()
+            .OrderBy(item => item.Candidate.DelayMs)
             .Select(item => item.Candidate.Id)
             .ToArray();
         var replacement = await FindWorkingNodeAsync(preferred, cancellationToken);
@@ -407,6 +521,7 @@ internal sealed class VpnController : IAsyncDisposable
         if (replacement is null) throw new InvalidOperationException("Не удалось найти резервный сервер");
 
         _selection = replacement;
+        _manual = false;
         PublishConnected(replacement);
         _journal.Record("failover_ready", "Выполнено переключение на резерв", new
         {
@@ -420,30 +535,35 @@ internal sealed class VpnController : IAsyncDisposable
         var api = _api;
         var current = _selection;
         if (api is null || current is null) return;
-        _standbyScanActive = true;
         try
         {
+            var fresh = FreshStandbys().ToArray();
+            if (fresh.Length >= 8) return;
+            var known = fresh.Select(item => item.Candidate.Id).ToHashSet(StringComparer.Ordinal);
             var candidates = (await api.CandidatesAsync(cancellationToken))
-                .Where(candidate => candidate.Id != current.Candidate.Id && !IsCoolingDown(candidate.Id))
+                .Where(candidate => candidate.Id != current.Candidate.Id &&
+                    !known.Contains(candidate.Id) && !IsCoolingDown(candidate.Id))
                 .OrderBy(candidate => candidate.Provider == current.Candidate.Provider)
                 .ThenBy(candidate => Penalty(candidate.Id))
                 .ThenBy(candidate => candidate.Pool)
                 .ThenBy(candidate => candidate.DelayMs)
-                .Take(6)
+                .Take(4)
                 .ToArray();
-            var verified = new List<Standby>();
-            foreach (var candidate in candidates)
+            var samples = await Task.WhenAll(candidates.Select(async candidate =>
             {
-                if (await api.ProbeCandidateAsync(candidate, 2, cancellationToken))
-                {
-                    verified.Add(new Standby(candidate, DateTimeOffset.Now));
-                    if (verified.Count >= 2) break;
-                }
-            }
-            _standbys = verified.ToArray();
+                var delay = await api.ProbeCandidateLatencyAsync(candidate, cancellationToken);
+                if (delay.HasValue)
+                    return new Standby(candidate with { DelayMs = delay.Value }, DateTimeOffset.Now);
+                if (_selection?.Candidate.Id != candidate.Id) RecordFailure(candidate.Id);
+                return null;
+            }));
+            cancellationToken.ThrowIfCancellationRequested();
+            var verified = samples.OfType<Standby>().ToArray();
+            _standbys = fresh.Concat(verified).OrderBy(item => item.Candidate.DelayMs).Take(8).ToArray();
+            if (verified.Length == 0) return;
             _journal.Record("standby_ready", "Резервные серверы проверены", new
             {
-                count = verified.Count,
+                count = verified.Length,
                 nodes = verified.Select(item => CoreApi.PrettyName(item.Candidate.Name)).ToArray(),
             });
         }
@@ -454,10 +574,12 @@ internal sealed class VpnController : IAsyncDisposable
         {
             _journal.Record("standby_error", "Ошибка фоновой проверки резервов", new { error = error.Message });
         }
-        finally
-        {
-            _standbyScanActive = false;
-        }
+    }
+
+    private IEnumerable<Standby> FreshStandbys()
+    {
+        var cutoff = DateTimeOffset.Now - VerificationAge;
+        return _standbys.Where(item => item.CheckedAt >= cutoff && !IsCoolingDown(item.Candidate.Id));
     }
 
     private async Task RefreshSourcesAsync(CancellationToken cancellationToken)
@@ -590,7 +712,7 @@ internal sealed class VpnController : IAsyncDisposable
         _selection = null;
         _standbys = [];
         _connectedAt = null;
-        _standbyScanActive = false;
+        _manual = false;
         _lastStandbyScan = default;
         _journal.Record("vpn_stopped", "VPN остановлен");
     }
@@ -662,5 +784,6 @@ internal sealed class VpnController : IAsyncDisposable
         await StopAsync();
         _lifecycle.Dispose();
         _mutation.Dispose();
+        _route.Dispose();
     }
 }

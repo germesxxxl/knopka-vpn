@@ -7,10 +7,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        ApplicationConfiguration.Initialize();
         if (args.Contains("--self-test", StringComparer.OrdinalIgnoreCase))
             return SelfTest.Run();
 
-        ApplicationConfiguration.Initialize();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => ShowFatal(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>

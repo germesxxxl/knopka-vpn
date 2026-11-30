@@ -126,18 +126,22 @@ internal sealed class CoreApi : IDisposable
         return false;
     }
 
-    public async Task<bool> ProbeCandidateAsync(Candidate candidate, int required, CancellationToken cancellationToken)
+    public async Task<int?> ProbeCandidateLatencyAsync(Candidate candidate, CancellationToken cancellationToken)
     {
-        var successes = 0;
+        var node = $"/providers/proxies/{Escape(candidate.Provider)}/{Escape(candidate.Name)}";
         foreach (var url in ProbeUrls)
         {
             try
             {
-                var path = $"/providers/proxies/{Escape(candidate.Provider)}/{Escape(candidate.Name)}/healthcheck" +
-                           $"?url={Escape(url)}&timeout=5000";
+                var path = $"{node}/healthcheck?url={Escape(url)}&timeout=2300&expected=204";
                 using var document = JsonDocument.Parse(await GetTextAsync(path, cancellationToken));
-                if (document.RootElement.GetProperty("delay").GetInt32() > 0) successes++;
-                if (successes >= required) return true;
+                var delay = document.RootElement.GetProperty("delay").GetInt32();
+                if (delay <= 0) continue;
+                using var details = JsonDocument.Parse(await GetTextAsync(node, cancellationToken));
+                if (details.RootElement.TryGetProperty("extra", out var extra) &&
+                    extra.TryGetProperty(url, out var result) &&
+                    result.TryGetProperty("alive", out var alive) && alive.GetBoolean())
+                    return delay;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -148,7 +152,7 @@ internal sealed class CoreApi : IDisposable
                 // A subscription can refresh while a background candidate is checked.
             }
         }
-        return false;
+        return null;
     }
 
     public async Task<TrafficSnapshot> TrafficAsync(string? selectedNode, CancellationToken cancellationToken)

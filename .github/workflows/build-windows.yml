@@ -59,6 +59,7 @@ jobs:
           if (-not (Select-String -Quiet -Pattern '^proxies:' -Path $reserve)) {
             throw "Invalid provider snapshot: global_reserve"
           }
+          Expand-Archive -LiteralPath "windows/flags-w40.zip" -DestinationPath (Join-Path $bundle "flags")
 
       - name: Download verified official Mihomo core
         shell: pwsh
@@ -106,6 +107,8 @@ jobs:
             "mihomo.exe",
             "bundle/providers/ru_mobile.yaml",
             "bundle/providers/global_reserve.yaml",
+            "bundle/flags/fi.png",
+            "bundle/flags/nl.png",
             "bundle/rules/category-ru.mrs",
             "bundle/rules/geoip-ru.mrs"
           )
@@ -113,7 +116,7 @@ jobs:
             if (-not (Test-Path (Join-Path $stage $item))) { throw "Missing deliverable: $item" }
           }
           $test = Start-Process -FilePath (Join-Path $stage "ButoneVPN.exe") `
-            -ArgumentList "--self-test" -Wait -PassThru
+            -ArgumentList "--self-test" -WindowStyle Hidden -Wait -PassThru
           Get-Content (Join-Path $env:TEMP "butone-self-test.log")
           if ($test.ExitCode -ne 0) { throw "Windows package self-test failed with exit code $($test.ExitCode)" }
           Compress-Archive -Path (Join-Path $stage "*") `

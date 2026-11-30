@@ -6,15 +6,15 @@ namespace Butone.Windows;
 
 internal sealed class MainForm : Form
 {
-    private static readonly Color BackgroundTop = Color.FromArgb(18, 28, 34);
-    private static readonly Color PanelColor = Color.FromArgb(29, 42, 48);
-    private static readonly Color TextDim = Color.FromArgb(180, 199, 194);
-    private static readonly Color Green = Color.FromArgb(34, 197, 94);
+    internal static readonly Color BackgroundTop = Color.FromArgb(18, 28, 34);
+    internal static readonly Color PanelColor = Color.FromArgb(29, 42, 48);
+    internal static readonly Color TextDim = Color.FromArgb(180, 199, 194);
+    internal static readonly Color Green = Color.FromArgb(34, 197, 94);
     private static readonly Color Amber = Color.FromArgb(245, 158, 11);
     private static readonly Color Red = Color.FromArgb(239, 68, 68);
 
     private readonly VpnController _controller = new();
-    private readonly Label _title = MakeLabel(25, FontStyle.Bold, Color.White);
+    private readonly Label _title = MakeLabel(20, FontStyle.Bold, Color.White);
     private readonly Label _detail = MakeLabel(11, FontStyle.Regular, TextDim);
     private readonly Label _server = MakeLabel(15, FontStyle.Bold, Color.White);
     private readonly Label _timer = MakeLabel(10, FontStyle.Regular, TextDim);
@@ -26,61 +26,78 @@ internal sealed class MainForm : Form
     private bool _allowClose;
     private VpnSnapshot _snapshot = VpnSnapshot.Off;
 
-    public MainForm()
+    public MainForm(bool showTray = true)
     {
         Text = "butone VPN";
         Icon = SystemIcons.Shield;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(520, 700);
-        ClientSize = new Size(520, 700);
+        MinimumSize = new Size(390, 400);
+        ClientSize = new Size(510, 585);
         BackColor = BackgroundTop;
         ForeColor = Color.White;
         Font = new Font("Segoe UI", 10f);
+        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var root = new TableLayoutPanel
+        var frame = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+        };
+        frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+        var viewport = new Panel { Name = "contentViewport", Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+        var root = new TableLayoutPanel
+        {
+            Name = "statusLayout",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = BackgroundTop,
             ColumnCount = 1,
-            RowCount = 8,
-            Padding = new Padding(28, 22, 28, 18),
+            RowCount = 7,
+            Padding = new Padding(20, 12, 20, 9),
+            Margin = Padding.Empty,
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 200));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 130));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
 
-        var header = new Panel { Dock = DockStyle.Fill };
+        var header = new TableLayoutPanel { Name = "headerLayout", Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
         header.Controls.Add(new Label
         {
             Text = "butone",
             Font = new Font("Segoe UI", 23f, FontStyle.Bold),
             ForeColor = Color.White,
-            AutoSize = true,
-            Location = new Point(0, 0),
-        });
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+        }, 0, 0);
         var version = Assembly.GetExecutingAssembly().GetName().Version;
         header.Controls.Add(new Label
         {
             Text = $"Windows 11  ·  {version?.Major}.{version?.Minor}.{version?.Build}",
             Font = new Font("Segoe UI", 9f),
             ForeColor = TextDim,
-            AutoSize = true,
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
-            Location = new Point(305, 13),
-        });
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleRight,
+        }, 1, 0);
         root.Controls.Add(header, 0, 0);
 
-        var powerHost = new Panel { Dock = DockStyle.Fill };
-        _power.Size = new Size(172, 172);
-        _power.Location = new Point((ClientSize.Width - 56 - _power.Width) / 2, 8);
-        _power.Anchor = AnchorStyles.Top;
+        var powerHost = new TableLayoutPanel { Name = "powerHost", Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 1, Margin = Padding.Empty };
+        powerHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        powerHost.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _power.Name = "powerButton";
+        _power.Size = new Size(158, 158);
+        _power.Anchor = AnchorStyles.None;
         _power.Font = new Font("Segoe UI", 19f, FontStyle.Bold);
         _power.ForeColor = Color.White;
         _power.FlatStyle = FlatStyle.Flat;
@@ -89,7 +106,7 @@ internal sealed class MainForm : Form
         _power.Text = "ВКЛЮЧИТЬ";
         _power.Cursor = Cursors.Hand;
         _power.Click += ToggleClicked;
-        powerHost.Controls.Add(_power);
+        powerHost.Controls.Add(_power, 0, 0);
         root.Controls.Add(powerHost, 0, 1);
 
         ConfigureCentered(_title);
@@ -122,19 +139,27 @@ internal sealed class MainForm : Form
         root.Controls.Add(_services, 0, 5);
         root.Controls.Add(_timer, 0, 6);
 
-        var report = new Button
+        var actions = new TableLayoutPanel
         {
-            Text = "Открыть отчёт о работе",
-            Dock = DockStyle.Fill,
-            FlatStyle = FlatStyle.Flat,
-            ForeColor = TextDim,
-            BackColor = PanelColor,
-            Cursor = Cursors.Hand,
+            Name = "actionsLayout", Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
+            Padding = new Padding(17, 4, 17, 8), Margin = Padding.Empty,
         };
-        report.FlatAppearance.BorderColor = Color.FromArgb(60, 81, 87);
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        var servers = MakeAction("Серверы");
+        servers.Click += (_, _) =>
+        {
+            using var picker = new ServerPickerForm(_controller.GetServerDirectory, _controller.ChooseServerAsync, _controller.UseAutomaticSelection);
+            picker.ShowDialog(this);
+        };
+        var report = MakeAction("Открыть отчёт");
         report.Click += (_, _) => OpenReport();
-        root.Controls.Add(report, 0, 7);
-        Controls.Add(root);
+        actions.Controls.Add(servers, 0, 0);
+        actions.Controls.Add(report, 1, 0);
+        viewport.Controls.Add(root);
+        frame.Controls.Add(viewport, 0, 0);
+        frame.Controls.Add(actions, 0, 1);
+        Controls.Add(frame);
 
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Открыть", null, (_, _) => RestoreWindow());
@@ -143,7 +168,7 @@ internal sealed class MainForm : Form
         {
             Icon = SystemIcons.Shield,
             Text = "butone VPN",
-            Visible = true,
+            Visible = showTray,
             ContextMenuStrip = trayMenu,
         };
         _tray.DoubleClick += (_, _) => RestoreWindow();
@@ -289,6 +314,28 @@ internal sealed class MainForm : Form
     {
         label.Dock = DockStyle.Fill;
         label.TextAlign = ContentAlignment.MiddleCenter;
+        label.AutoEllipsis = true;
+    }
+
+    internal static Button MakeAction(string text)
+    {
+        var button = new Button
+        {
+            Text = text, Dock = DockStyle.Fill, FlatStyle = FlatStyle.Flat,
+            ForeColor = Color.White, BackColor = PanelColor, Cursor = Cursors.Hand,
+        };
+        button.FlatAppearance.BorderColor = Color.FromArgb(60, 81, 87);
+        return button;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _clock.Dispose();
+            _tray.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }
 
@@ -297,15 +344,19 @@ internal sealed class RoundButton : Button
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        if (Width < 8 || Height < 8) return;
         using var path = new GraphicsPath();
         path.AddEllipse(ClientRectangle);
+        var previous = Region;
         Region = new Region(path);
+        previous?.Dispose();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         base.OnPaint(e);
+        if (Width < 8 || Height < 8) return;
         using var pen = new Pen(Color.FromArgb(120, Color.White), 3f);
         e.Graphics.DrawEllipse(pen, 3, 3, Width - 7, Height - 7);
     }
