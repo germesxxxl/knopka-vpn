@@ -204,7 +204,7 @@ internal sealed class ServerPickerForm : Form
     };
 
     private static string ServerCount(int count) => $"{count} " + (count % 100 is >= 11 and <= 14
-        ? "серверов" : count % 10 switch { 1 => "сервер", 2 or 3 or 4 => "сервера", _ => "серверов" });
+        ? "серверов" : (count % 10) switch { 1 => "сервер", 2 or 3 or 4 => "сервера", _ => "серверов" });
 
     protected override void Dispose(bool disposing)
     {
