@@ -6,6 +6,7 @@ import app.butone.vpn.BuildConfig
 import app.butone.vpn.diagnostics.EventJournal
 import app.butone.vpn.vpn.CoreApi
 import app.butone.vpn.vpn.VpnState
+import app.butone.vpn.vpn.VpnStatus
 import core.Core
 import java.io.File
 import java.io.Writer
@@ -37,7 +38,13 @@ object Diagnostics {
         writer.appendLine("butone ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         writer.appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
         writer.appendLine("Core: ${runCatching { Core.version() }.getOrDefault("?")}, running=${runCatching { Core.isRunning() }.getOrDefault(false)}")
-        writer.appendLine("Status: ${VpnState.status.value.javaClass.simpleName}")
+        val status = when (val state = VpnState.status.value) {
+            VpnStatus.Disconnected -> "disconnected"
+            is VpnStatus.Connecting -> "connecting / ${state.progress.stage.name}"
+            is VpnStatus.Connected -> "connected"
+            is VpnStatus.Error -> "error"
+        }
+        writer.appendLine("Status: $status")
         writer.appendLine("Network: ${EventJournal.networkKind(context)}")
         writer.appendLine("Installed/journal since: ${Date(journal.installedAt)}")
         writer.appendLine("Journal size: ${journal.retainedBytes() / 1024} KB")

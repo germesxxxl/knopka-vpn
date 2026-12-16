@@ -1,5 +1,6 @@
 package app.butone.vpn.vpn
 
+import core.Core
 import kotlinx.coroutines.async
 import org.json.JSONObject
 import java.io.IOException
@@ -25,6 +26,18 @@ class CoreApi(private val secret: String) {
     }
 
     data class ConnectionBytes(val upload: Long, val download: Long)
+
+    data class CandidateDiagnosis(
+        val candidate: Candidate,
+        val target: String,
+        val dns: String,
+        val tcp: String,
+        val proxy: String,
+        val tls: String,
+        val https: String,
+        val httpCode: Int,
+        val delayMs: Int?,
+    )
 
     data class TrafficSnapshot(
         val proxied: Map<String, ConnectionBytes>,
@@ -82,6 +95,16 @@ class CoreApi(private val secret: String) {
         val (url, status) = PROBE_TARGETS[destination % PROBE_TARGETS.size]
         val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}"
         return measuredDelay(path, "healthcheck", url, status, timeoutMs, reportControllerFailure = true)
+    }
+
+    fun diagnoseCandidate(candidate: Candidate, destination: Int): CandidateDiagnosis {
+        val data = JSONObject(Core.diagnoseCandidate(candidate.provider, candidate.name, destination))
+        val https = data.getString("https")
+        return CandidateDiagnosis(
+            candidate, data.optString("target"), data.getString("dns"), data.getString("tcp"),
+            data.getString("proxy"), data.getString("tls"), https, data.optInt("http"),
+            data.optInt("delay_ms").takeIf { https == "ok" && it > 0 },
+        )
     }
 
     private fun measuredDelay(

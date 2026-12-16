@@ -349,6 +349,7 @@ private fun stageTitle(stage: ConnectionStage): String = when (stage) {
     ConnectionStage.LOADING_SERVERS -> "Загружаем серверы"
     ConnectionStage.STARTING_CORE -> "Запускаем проверку"
     ConnectionStage.CHECKING_SERVERS -> "Быстрый поиск"
+    ConnectionStage.CHECKING_NETWORK -> "Диагностика сети"
     ConnectionStage.CHECKING_SERVICES -> "Проверяем доступность"
     ConnectionStage.TRYING_NEXT -> "Расширенный поиск"
     ConnectionStage.RECOVERING -> "Восстанавливаем соединение"

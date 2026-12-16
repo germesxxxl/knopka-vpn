@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -479,6 +480,47 @@ class ButoneVpnService : VpnService() {
                         val ordered = rankedCandidates(catalog, reputation, verified, search.checked)
                         search.considered += ordered.map { it.id }
                         val elapsed = now - ensureSearchStartedAt()
+                        if (!BuildConfig.IS_TV && !search.diagnosed && elapsed >= FAST_SEARCH_MS && catalog.isNotEmpty()) {
+                            search.diagnosed = true
+                            val available = (ordered + catalog).distinctBy { it.id }
+                            val diverse = available.distinctBy { it.provider to it.protocol }
+                            val sample = (diverse + available).distinctBy { it.id }.take(DIAGNOSTIC_SAMPLE_SIZE)
+                            connecting(
+                                "Проверяем DNS, соединение и HTTPS на нескольких серверах",
+                                ConnectionStage.CHECKING_NETWORK,
+                            )
+                            journal.record("probe_diagnostic_start", "Начата диагностика подключения", mapOf(
+                                "profiles" to sample.size, "transport" to network.substringBefore('_'),
+                            ))
+                            val results = sample.mapIndexed { index, candidate ->
+                                async { api.diagnoseCandidate(candidate, index % 3) }
+                            }.awaitAll()
+                            if (network != networkKey()) continue
+                            for (result in results) {
+                                journal.record("probe_diagnostic", "Результат проверки профиля", mapOf(
+                                    "provider" to result.candidate.provider, "protocol" to result.candidate.protocol,
+                                    "target" to result.target, "dns" to result.dns, "tcp" to result.tcp,
+                                    "proxy" to result.proxy, "tls" to result.tls, "https" to result.https,
+                                    "http" to result.httpCode.takeIf { it > 0 }, "delay_ms" to result.delayMs,
+                                ).filterValues { it != null })
+                            }
+                            val working = results.mapNotNull { result ->
+                                result.delayMs?.let { result.candidate.copy(delayMs = it) }
+                            }.sortedBy { it.delayMs }
+                            for (candidate in working) {
+                                if (promote(candidate, false)) {
+                                    record(ProbeResult(candidate, candidate.delayMs))
+                                    break
+                                }
+                            }
+                            if (selected != null) {
+                                publishDirectory()
+                                val candidate = checkNotNull(selected)
+                                VpnState.set(connectedStatus(candidate, null, verified.size, catalog.size, since))
+                                nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+                            }
+                            continue
+                        }
                         val background = elapsed >= FOREGROUND_SEARCH_MS
                         if (background && ordered.isNotEmpty() && now < search.nextBatchAt) {
                             connecting(
@@ -618,6 +660,7 @@ class ButoneVpnService : VpnService() {
         val checked = mutableSetOf<String>()
         val considered = mutableSetOf<String>()
         var nextBatchAt = 0L
+        var diagnosed = false
     }
 
     private data class HotStandby(val candidate: CoreApi.Candidate, val checkedAt: Long)
@@ -887,6 +930,7 @@ class ButoneVpnService : VpnService() {
         private const val QUICK_FAILURES_BEFORE_RECHECK = 3
         private const val TRAFFIC_FAILURES_BEFORE_SWITCH = 2
         private const val FAST_SEARCH_MS = 10_000L
+        private const val DIAGNOSTIC_SAMPLE_SIZE = 4
         private const val FOREGROUND_SEARCH_MS = 35_000L
         private const val BACKGROUND_SEARCH_INTERVAL_MS = 4_000L
         private const val FAST_PROBE_MS = 1_800
