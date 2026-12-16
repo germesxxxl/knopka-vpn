@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 env:
-  MIHOMO_VERSION: v1.19.34
+  MIHOMO_VERSION: v1.19.35
 
 jobs:
   build:

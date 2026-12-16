@@ -234,7 +234,7 @@ private fun PowerButton(phase: Phase, progress: ConnectionProgress?, onToggle: (
                             style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
                         )
                     }
-                    if (progress?.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                    if (progress?.stage?.isBackground != true) {
                         drawArc(
                             color = Palette.Amber,
                             startAngle = spin,
@@ -304,7 +304,7 @@ private fun Info(phase: Phase, status: VpnStatus) {
                 if (progress.candidateTotal > 0) {
                     Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal}")
                 }
-                if (progress.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                if (!progress.stage.isBackground) {
                     ConnectionServiceGrid(progress.services)
                     SearchTimer(progress.startedAt)
                 }
@@ -347,11 +347,12 @@ private fun Info(phase: Phase, status: VpnStatus) {
 private fun stageTitle(stage: ConnectionStage): String = when (stage) {
     ConnectionStage.PREPARING -> "Подготавливаем подключение"
     ConnectionStage.LOADING_SERVERS -> "Загружаем серверы"
-    ConnectionStage.STARTING_CORE -> "Запускаем туннель"
+    ConnectionStage.STARTING_CORE -> "Запускаем проверку"
     ConnectionStage.CHECKING_SERVERS -> "Быстрый поиск"
     ConnectionStage.CHECKING_SERVICES -> "Проверяем доступность"
     ConnectionStage.TRYING_NEXT -> "Расширенный поиск"
     ConnectionStage.RECOVERING -> "Восстанавливаем соединение"
+    ConnectionStage.BACKGROUND_SEARCH -> "Поиск продолжается в фоне"
     ConnectionStage.WAITING_FOR_SERVERS -> "Рабочий сервер не найден"
 }
 

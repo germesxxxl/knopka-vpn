@@ -34,13 +34,9 @@ var (
 	running bool
 )
 
-// Start applies configYAML and starts the core. homeDir must contain the
-// provider and rule-set files referenced by the config (relative paths).
-// Calling Start while running restarts the core with the new config.
-//
-// Returns an error if the TUN listener did not come up: Mihomo itself only
-// logs that failure, which would leave a VPN that silently drops all traffic.
-func Start(homeDir string, configYAML string, tunFd int32) error {
+// StartProbe loads the local catalog and controller before Android routes traffic
+// into the VPN. The selected route and provider state stay in this core instance.
+func StartProbe(homeDir string, configYAML string) error {
 	startLogCapture()
 
 	mu.Lock()
@@ -52,29 +48,34 @@ func Start(homeDir string, configYAML string, tunFd int32) error {
 
 	constant.SetHomeDir(homeDir)
 	constant.SetConfig(filepath.Join(homeDir, "config.yaml"))
-	// Parse before duplicating the Android descriptor. A malformed config then
-	// cannot leak a detached fd. The duplicate is created here and ownership is
-	// transferred to sing-tun only when the validated config is applied.
-	if _, err := executor.ParseWithBytes([]byte(configYAML)); err != nil {
+	if err := hub.Parse([]byte(configYAML), func(cfg *config.Config) {
+		cfg.General.Tun.Enable = false
+	}); err != nil {
 		return err
+	}
+	running = true
+	return nil
+}
+
+// AttachTun adds Android's TUN to the running core without reloading providers
+// or resetting the selected route. Kotlin keeps ownership of its original fd.
+func AttachTun(tunFd int32) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if !running {
+		return errors.New("VPN-ядро не запущено")
+	}
+	conf := listener.GetTunConf()
+	if conf.Enable {
+		return nil
 	}
 	coreFd, err := unix.Dup(int(tunFd))
 	if err != nil {
 		return fmt.Errorf("duplicate TUN fd: %w", err)
 	}
-
-	// ReCreateTun skips creating a listener when the new tun config equals its
-	// cached config. Reset through the listener API so the cache and listener are
-	// changed together under Mihomo's own lock.
-	listener.ReCreateTun(LC.Tun{}, tunnel.Tunnel)
-
-	if err := hub.Parse([]byte(configYAML), func(cfg *config.Config) {
-		cfg.General.Tun.FileDescriptor = coreFd
-	}); err != nil {
-		_ = unix.Close(coreFd)
-		return err
-	}
-	running = true
+	conf.Enable = true
+	conf.FileDescriptor = coreFd
+	listener.ReCreateTun(conf, tunnel.Tunnel)
 
 	if !listener.GetTunConf().Enable {
 		msg := lastLogContaining("TUN")
@@ -83,7 +84,6 @@ func Start(homeDir string, configYAML string, tunFd int32) error {
 		// that path no listener owns coreFd, so close it here or Android keeps a
 		// ghost VPN network alive after the service reports the startup error.
 		_ = unix.Close(coreFd)
-		shutdownLocked()
 		if msg == "" {
 			msg = "unknown error"
 		}

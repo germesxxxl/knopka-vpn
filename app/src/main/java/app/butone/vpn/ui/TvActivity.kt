@@ -98,6 +98,7 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> U
     val active = status is VpnStatus.Connecting || status is VpnStatus.Connected
     val ready = status is VpnStatus.Connected && status.node != null
     val error = status as? VpnStatus.Error
+    val stage = (status as? VpnStatus.Connecting)?.progress?.stage
     val top by animateColorAsState(
         targetValue = when {
             error != null -> Color(0xFF4A1515)
@@ -170,8 +171,9 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> U
                     text = when {
                         error != null -> "Не удалось подключиться"
                         ready -> "VPN подключён"
-                        (status as? VpnStatus.Connecting)?.progress?.stage == ConnectionStage.WAITING_FOR_SERVERS ->
+                        stage == ConnectionStage.WAITING_FOR_SERVERS ->
                             "Рабочий сервер не найден"
+                        stage == ConnectionStage.BACKGROUND_SEARCH -> "Поиск продолжается в фоне"
                         active -> "Ищем рабочий сервер…"
                         else -> "VPN выключен"
                     },
@@ -205,7 +207,7 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> U
                     if (status.progress.candidateTotal > 0) {
                         Text("Проверено ${status.progress.candidateIndex} из ${status.progress.candidateTotal}", color = Palette.TextDim)
                     }
-                    if (status.progress.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                    if (!status.progress.stage.isBackground) {
                         SearchTimer(status.progress.startedAt)
                     }
                 }

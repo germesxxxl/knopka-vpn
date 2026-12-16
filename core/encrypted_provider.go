@@ -43,6 +43,13 @@ func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) 
 		if !unambiguous || name == "" || (encryptedOnly && !encryptedProxy(proxy)) {
 			continue
 		}
+		if stringField(proxy, "type") == "vmess" {
+			cipher, supplied := proxy["cipher"]
+			if supplied && (cipher == nil || stringField(proxy, "cipher") == "null" ||
+				stringField(proxy, "cipher") == "~") {
+				continue
+			}
+		}
 		// The app owns the routing and trust settings. A profile cannot select
 		// another dialer, bind a network, or load keys from the device.
 		for _, key := range []string{

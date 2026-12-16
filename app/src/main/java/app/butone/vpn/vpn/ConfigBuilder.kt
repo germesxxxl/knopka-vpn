@@ -49,7 +49,7 @@ object ConfigBuilder {
             |  store-fake-ip: false
             |
             |tun:
-            |  enable: true
+            |  enable: false
             |  device: butone
             |  stack: gvisor
             |  inet4-address: [172.19.0.1/30]
@@ -71,6 +71,10 @@ object ConfigBuilder {
             |  nameserver: [tls://1.1.1.1, tls://8.8.8.8, https://dns.google/dns-query, https://cloudflare-dns.com/dns-query]
             |  proxy-server-nameserver: [77.88.8.8, 8.8.8.8, 1.1.1.1]
             |  direct-nameserver: [77.88.8.8, 77.88.8.1]
+            |  nameserver-policy:
+            |    www.gstatic.com: &probe-dns ['https://1.1.1.1/dns-query#DIRECT', 'https://8.8.8.8/dns-query#DIRECT']
+            |    cp.cloudflare.com: *probe-dns
+            |    www.apple.com: *probe-dns
             |
             |sniffer:
             |  enable: true

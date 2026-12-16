@@ -19,7 +19,11 @@ enum class ConnectionStage {
     CHECKING_SERVICES,
     TRYING_NEXT,
     RECOVERING,
-    WAITING_FOR_SERVERS,
+    BACKGROUND_SEARCH,
+    WAITING_FOR_SERVERS;
+
+    val isBackground: Boolean
+        get() = this == BACKGROUND_SEARCH || this == WAITING_FOR_SERVERS
 }
 
 data class ConnectionProgress(

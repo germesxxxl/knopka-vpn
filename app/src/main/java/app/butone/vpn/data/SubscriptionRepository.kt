@@ -19,10 +19,8 @@ import java.nio.file.StandardCopyOption
 /**
  * Keeps one cached YAML file per [Source] under `filesDir/mihomo/providers`.
  *
- * Connecting never waits for the network: on first run the snapshot bundled in
- * the APK (assets/subs) is used, afterwards the last downloaded copy. Fresh lists
- * are fetched in the background once connected — through Mihomo's local proxy,
- * so the download works even where GitHub and its mirrors are blocked.
+ * Connecting uses the freshest compatible local snapshot. Lists are refreshed
+ * in the background, using Mihomo's local proxy once a server is connected.
  */
 class SubscriptionRepository(private val context: Context) {
 
@@ -33,6 +31,13 @@ class SubscriptionRepository(private val context: Context) {
     private val providerDir = File(homeDir, "providers")
     private val ruleDir = File(homeDir, "rules")
     private val catalogFile = File(homeDir, "source-catalog.json")
+    private val bundleTimestamp by lazy {
+        runCatching {
+            context.assets.open("subs/snapshot-epoch.txt").bufferedReader().use {
+                Math.multiplyExact(it.readText().trim().toLong(), 1_000L)
+            }
+        }.getOrDefault(0L)
+    }
     private var sources = SourceCatalog.load(catalogFile)
 
     fun providerFile(source: Source) = File(providerDir, "${source.id}.yaml")
@@ -151,22 +156,30 @@ class SubscriptionRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    /** Revalidates an older cache before letting the phone core open it. */
+    /** Revalidates the cache and prefers a newer compatible bundled snapshot. */
     private fun prepareCache(source: Source, file: File): Boolean = runCatching {
+        val stamp = stampFile(source)
+        val cachedAt = stamp.lastModified().takeIf { it > 0L } ?: file.lastModified()
         val cached = file.takeIf { it.isFile && it.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() }
             ?.readBytes()
-        if (cached != null) {
-            val approvedCache = prepareProvider(source, cached)
-            if (approvedCache != null) {
-                if (!approvedCache.contentEquals(cached)) writeProviderAtomically(file, approvedCache)
+        val approvedCache = cached?.let { prepareProvider(source, it) }
+        if (approvedCache == null || bundleTimestamp > cachedAt) {
+            val approvedAsset = runCatching {
+                val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
+                prepareProvider(source, asset)
+            }.getOrNull()
+            if (approvedAsset != null) {
+                writeProviderAtomically(file, approvedAsset)
+                stamp.delete() // Keep missing network refreshes eligible.
+                if (bundleTimestamp > 0L) file.setLastModified(bundleTimestamp)
                 return@runCatching true
             }
         }
-        val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
-        val approvedAsset = prepareProvider(source, asset) ?: return@runCatching false
-        writeProviderAtomically(file, approvedAsset)
-        // The bundled snapshot has no network freshness timestamp.
-        stampFile(source).delete()
+        if (approvedCache == null || cached == null) return@runCatching false
+        if (!approvedCache.contentEquals(cached)) {
+            writeProviderAtomically(file, approvedCache)
+            if (cachedAt > 0L) file.setLastModified(cachedAt)
+        }
         true
     }.onFailure { Log.w(TAG, "Could not prepare provider ${source.id}", it) }
         .getOrDefault(false)

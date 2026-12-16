@@ -50,6 +50,7 @@ class NodeReputation(context: Context, private val network: String) {
 
     private fun cooldownUntil(node: String) = prefs.getLong("${key(node)}_until", 0L)
 
-    private fun key(node: String) = "${network}_$node"
+    // Retry nodes rejected under the older, tighter probe timeouts.
+    private fun key(node: String) = "probes_v3_${network}_$node"
 
 }

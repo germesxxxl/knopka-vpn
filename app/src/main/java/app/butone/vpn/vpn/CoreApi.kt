@@ -67,36 +67,36 @@ class CoreApi(private val secret: String) {
         )
     }
 
-    /** Performs a fresh request through the currently selected outbound. */
     /**
      * A single captive-portal URL can fail while the tunnel is healthy. Require
      * independent destinations before treating the selected path as alive.
      */
     suspend fun probeSelectedQuorum(): Boolean = kotlinx.coroutines.coroutineScope {
-        PROBE_URLS.map { url ->
-            async { measuredDelay("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}", "delay", url, 2500) != null }
+        PROBE_TARGETS.map { (url, status) ->
+            async { measuredDelay("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}", "delay", url, status, 2500) != null }
         }.count { it.await() } >= 2
     }
 
     /** Tests a provider-owned node without changing the user's AUTO selector. */
     fun probeCandidate(candidate: Candidate, destination: Int, timeoutMs: Int = 2200): Int? {
-        val url = PROBE_URLS[destination % PROBE_URLS.size]
+        val (url, status) = PROBE_TARGETS[destination % PROBE_TARGETS.size]
         val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}"
-        return measuredDelay(path, "healthcheck", url, timeoutMs, reportControllerFailure = true)
+        return measuredDelay(path, "healthcheck", url, status, timeoutMs, reportControllerFailure = true)
     }
 
     private fun measuredDelay(
         path: String,
         action: String,
         url: String,
+        status: Int,
         timeoutMs: Int,
         reportControllerFailure: Boolean = false,
     ): Int? =
         runCatching {
-            val delay = JSONObject(get("$path/$action?url=${enc(url)}&timeout=$timeoutMs&expected=204", timeoutMs + 750))
+            val delay = JSONObject(get("$path/$action?url=${enc(url)}&timeout=$timeoutMs&expected=$status", timeoutMs + 750))
                 .getInt("delay")
             // Mihomo can return a delay on a status mismatch. Its per-URL
-            // state is what confirms the remote HTTPS response matched 204.
+            // state confirms the response matched the destination's expected status.
             val verified = JSONObject(get(path, 1000)).optJSONObject("extra")
                 ?.optJSONObject(url)?.optBoolean("alive") == true
             delay.takeIf { verified && it > 0 }
@@ -267,10 +267,10 @@ class CoreApi(private val secret: String) {
             return VerifiedServer(candidate.id, region, city, displayCode, candidate.delayMs)
         }
 
-        private val PROBE_URLS = listOf(
-            "https://www.gstatic.com/generate_204",
-            "https://cp.cloudflare.com/generate_204",
-            "https://connectivitycheck.gstatic.com/generate_204",
+        private val PROBE_TARGETS = listOf(
+            "https://www.gstatic.com/generate_204" to 204,
+            "https://cp.cloudflare.com/generate_204" to 204,
+            "https://www.apple.com/library/test/success.html" to 200,
         )
         private val DNS_HOSTS = setOf(
             "dns.google",

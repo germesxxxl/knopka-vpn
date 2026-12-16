@@ -37,3 +37,5 @@ else
   rm -f "$A/subs/fox_reserve.yaml"
   echo "fox_reserve: optional snapshot unavailable"
 fi
+
+date +%s > "$A/subs/snapshot-epoch.txt"

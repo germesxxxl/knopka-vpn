@@ -29,6 +29,8 @@ proxies:
   - {name: secure-hysteria, type: hysteria2, server: vpn.example.org, port: 443, password: example}
   - {name: secure-ss, type: ss, server: vpn.example.org, port: 443, password: example, cipher: aes-256-gcm}
   - {name: secure-vmess, type: vmess, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, network: ws, tls: true}
+  - {name: invalid-vmess, type: vmess, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, network: ws, tls: true, cipher: "null"}
+  - {name: null-vmess, type: vmess, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, network: ws, tls: true, cipher: null}
   - {name: plain-vless, type: vless, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, tls: false}
   - {name: plain-vmess, type: vmess, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, cipher: none}
   - {name: alternate-transport, type: vmess, server: vpn.example.org, port: 443, uuid: 1b8ff809-735d-4dc4-9db7-163b682be798, network: kcp, tls: true}
