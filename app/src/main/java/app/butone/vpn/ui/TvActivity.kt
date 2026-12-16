@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.butone.vpn.vpn.ButoneVpnService
+import app.butone.vpn.vpn.ConnectionStage
 import app.butone.vpn.vpn.VpnState
 import app.butone.vpn.vpn.VpnStatus
 import kotlinx.coroutines.delay
@@ -169,6 +170,8 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> U
                     text = when {
                         error != null -> "Не удалось подключиться"
                         ready -> "VPN подключён"
+                        (status as? VpnStatus.Connecting)?.progress?.stage == ConnectionStage.WAITING_FOR_SERVERS ->
+                            "Рабочий сервер не найден"
                         active -> "Ищем рабочий сервер…"
                         else -> "VPN выключен"
                     },
@@ -199,10 +202,12 @@ private fun TvScreen(status: VpnStatus, onToggle: () -> Unit, onServers: () -> U
                 }
                 Text(details, color = Palette.TextDim, fontSize = 25.sp, lineHeight = 34.sp)
                 if (status is VpnStatus.Connecting) {
-                    if (status.progress.candidateIndex > 0) {
-                        Text("Проверено · ${status.progress.candidateIndex}", color = Palette.TextDim)
+                    if (status.progress.candidateTotal > 0) {
+                        Text("Проверено ${status.progress.candidateIndex} из ${status.progress.candidateTotal}", color = Palette.TextDim)
                     }
-                    SearchTimer(status.progress.startedAt)
+                    if (status.progress.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                        SearchTimer(status.progress.startedAt)
+                    }
                 }
                 TextButton(onClick = onServers) { Text("Серверы", fontSize = 23.sp) }
             }

@@ -234,15 +234,17 @@ private fun PowerButton(phase: Phase, progress: ConnectionProgress?, onToggle: (
                             style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
                         )
                     }
-                    drawArc(
-                        color = Palette.Amber,
-                        startAngle = spin,
-                        sweepAngle = 24f,
-                        useCenter = false,
-                        topLeft = Offset(center.x - r, center.y - r),
-                        size = Size(r * 2, r * 2),
-                        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
-                    )
+                    if (progress?.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                        drawArc(
+                            color = Palette.Amber,
+                            startAngle = spin,
+                            sweepAngle = 24f,
+                            useCenter = false,
+                            topLeft = Offset(center.x - r, center.y - r),
+                            size = Size(r * 2, r * 2),
+                            style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
+                        )
+                    }
                 }
                 else -> Unit
             }
@@ -299,11 +301,13 @@ private fun Info(phase: Phase, status: VpnStatus) {
                 val progress = liveProgress ?: previousProgress ?: return@Column
                 Title(stageTitle(progress.stage))
                 Sub(progress.detail, maxWidth = true)
-                if (progress.candidateIndex > 0) {
-                    Sub("Проверено в текущем поиске · ${progress.candidateIndex}")
+                if (progress.candidateTotal > 0) {
+                    Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal}")
                 }
-                ConnectionServiceGrid(progress.services)
-                SearchTimer(progress.startedAt)
+                if (progress.stage != ConnectionStage.WAITING_FOR_SERVERS) {
+                    ConnectionServiceGrid(progress.services)
+                    SearchTimer(progress.startedAt)
+                }
             }
             Phase.Error -> {
                 Title("Не удалось подключиться")
@@ -344,10 +348,11 @@ private fun stageTitle(stage: ConnectionStage): String = when (stage) {
     ConnectionStage.PREPARING -> "Подготавливаем подключение"
     ConnectionStage.LOADING_SERVERS -> "Загружаем серверы"
     ConnectionStage.STARTING_CORE -> "Запускаем туннель"
-    ConnectionStage.CHECKING_SERVERS -> "Подбираем лучший сервер"
+    ConnectionStage.CHECKING_SERVERS -> "Быстрый поиск"
     ConnectionStage.CHECKING_SERVICES -> "Проверяем доступность"
-    ConnectionStage.TRYING_NEXT -> "Пробуем другой сервер"
+    ConnectionStage.TRYING_NEXT -> "Расширенный поиск"
     ConnectionStage.RECOVERING -> "Восстанавливаем соединение"
+    ConnectionStage.WAITING_FOR_SERVERS -> "Рабочий сервер не найден"
 }
 
 @Composable

@@ -3,6 +3,7 @@ package app.butone.vpn.vpn
 import kotlinx.coroutines.async
 import org.json.JSONObject
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -17,6 +18,7 @@ class CoreApi(private val secret: String) {
         val delayMs: Int,
         /** 0 regular, 1 restricted/white-list, 2 unnamed or reserve. */
         val pool: Int,
+        val protocol: String,
     ) {
         /** Stable identity for reputation; display names can be identical across sources. */
         val id: String get() = PROFILE_SUFFIX.find(name)?.groupValues?.get(1) ?: "$provider|$name"
@@ -46,7 +48,7 @@ class CoreApi(private val secret: String) {
                 val proxy = proxies.getJSONObject(i)
                 val name = proxy.optString("name")
                 if (name.isBlank()) continue
-                val candidate = Candidate(name, key, lastDelay(proxy) ?: 0, pool(key, name))
+                val candidate = Candidate(name, key, lastDelay(proxy) ?: 0, pool(key, name), proxy.optString("type"))
                 val previous = result[candidate.id]
                 if (previous == null || sourcePriority(candidate.provider) < sourcePriority(previous.provider)) {
                     result[candidate.id] = candidate
@@ -77,13 +79,19 @@ class CoreApi(private val secret: String) {
     }
 
     /** Tests a provider-owned node without changing the user's AUTO selector. */
-    fun probeCandidate(candidate: Candidate, destination: Int): Int? {
+    fun probeCandidate(candidate: Candidate, destination: Int, timeoutMs: Int = 2200): Int? {
         val url = PROBE_URLS[destination % PROBE_URLS.size]
         val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}"
-        return measuredDelay(path, "healthcheck", url, 2200)
+        return measuredDelay(path, "healthcheck", url, timeoutMs, reportControllerFailure = true)
     }
 
-    private fun measuredDelay(path: String, action: String, url: String, timeoutMs: Int): Int? =
+    private fun measuredDelay(
+        path: String,
+        action: String,
+        url: String,
+        timeoutMs: Int,
+        reportControllerFailure: Boolean = false,
+    ): Int? =
         runCatching {
             val delay = JSONObject(get("$path/$action?url=${enc(url)}&timeout=$timeoutMs&expected=204", timeoutMs + 750))
                 .getInt("delay")
@@ -92,7 +100,10 @@ class CoreApi(private val secret: String) {
             val verified = JSONObject(get(path, 1000)).optJSONObject("extra")
                 ?.optJSONObject(url)?.optBoolean("alive") == true
             delay.takeIf { verified && it > 0 }
-        }.getOrNull()
+        }.getOrElse { error ->
+            if (reportControllerFailure && error is ConnectException) throw error
+            null
+        }
 
     /** Raw /connections: totals plus every live connection with its inbound type and chain. */
     fun connections(): JSONObject = JSONObject(get("/connections"))

@@ -39,7 +39,7 @@ object ConfigBuilder {
             |mode: rule
             |log-level: info
             |ipv6: false
-            |unified-delay: true
+            |unified-delay: false
             |tcp-concurrent: true
             |find-process-mode: off
             |external-controller: 127.0.0.1:$CONTROLLER_PORT

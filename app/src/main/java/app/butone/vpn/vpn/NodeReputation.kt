@@ -5,6 +5,7 @@ import android.content.Context
 /** Per-network circuit breaker: repeatedly bad nodes are temporarily skipped. */
 class NodeReputation(context: Context, private val network: String) {
     private val prefs = context.getSharedPreferences("node_reputation_v2", Context.MODE_PRIVATE)
+    private val transport = network.substringBefore('_')
 
     fun isCoolingDown(node: String): Boolean = cooldownUntil(node) > System.currentTimeMillis()
 
@@ -34,12 +35,18 @@ class NodeReputation(context: Context, private val network: String) {
 
     fun remember(node: String) {
         if ('|' in node) return
-        val ids = (listOf(node) + recent()).distinct().take(4)
-        prefs.edit().putString("recent_$network", ids.joinToString("|")).apply()
+        val editor = prefs.edit()
+        for (key in listOf(network, transport).distinct()) {
+            val ids = (listOf(node) + recentFor(key)).distinct().take(4)
+            editor.putString("recent_$key", ids.joinToString("|"))
+        }
+        editor.apply()
     }
 
-    fun recent(): List<String> =
-        prefs.getString("recent_$network", "").orEmpty().split('|').filter { it.isNotEmpty() }
+    fun recent(): List<String> = (recentFor(network) + recentFor(transport)).distinct()
+
+    private fun recentFor(key: String) =
+        prefs.getString("recent_$key", "").orEmpty().split('|').filter { it.isNotEmpty() }
 
     private fun cooldownUntil(node: String) = prefs.getLong("${key(node)}_until", 0L)
 

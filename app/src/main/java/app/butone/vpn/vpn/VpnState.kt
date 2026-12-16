@@ -19,6 +19,7 @@ enum class ConnectionStage {
     CHECKING_SERVICES,
     TRYING_NEXT,
     RECOVERING,
+    WAITING_FOR_SERVERS,
 }
 
 data class ConnectionProgress(
