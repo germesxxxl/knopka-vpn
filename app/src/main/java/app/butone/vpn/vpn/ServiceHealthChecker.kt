@@ -1,12 +1,12 @@
 package app.butone.vpn.vpn
 
+import core.Core
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.net.Socket
 import java.net.URL
 import kotlin.system.measureTimeMillis
 
@@ -29,9 +29,10 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
         }
     }
 
-    suspend fun check(onProgress: (List<Result>) -> Unit = {}): Report = coroutineScope {
-        val completed = mutableListOf<Result>()
+    suspend fun check(telegramResult: Result, onProgress: (List<Result>) -> Unit = {}): Report = coroutineScope {
+        val completed = mutableListOf(telegramResult)
         val progressLock = Any()
+        onProgress(completed.toList())
         fun tracked(block: () -> Result): Result {
             val result = block()
             synchronized(progressLock) {
@@ -43,10 +44,10 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
         val probes = listOf(
             async(Dispatchers.IO) { tracked { http("YouTube", "https://www.youtube.com/generate_204", exactStatus = 204) } },
             async(Dispatchers.IO) { tracked { http("Instagram", "https://www.instagram.com/robots.txt") } },
-            async(Dispatchers.IO) { tracked { telegram() } },
             async(Dispatchers.IO) { tracked { http("WhatsApp", "https://web.whatsapp.com/favicon.ico") } },
         )
-        Report(probes.map { it.await() })
+        val (youTube, instagram, whatsApp) = probes.map { it.await() }
+        Report(listOf(youTube, instagram, telegramResult, whatsApp))
     }
 
     private fun http(service: String, address: String, exactStatus: Int? = null): Result {
@@ -87,24 +88,17 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
         return Result(service, error.isEmpty() && statusOk && bodyOk, elapsed, error.ifEmpty { "HTTP $status" }, bytes)
     }
 
-    private fun telegram(): Result {
-        var error = ""
-        val elapsed = measureTimeMillis {
-            runCatching {
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", proxyPort))
-                Socket(proxy).use { socket ->
-                    socket.connect(InetSocketAddress("149.154.167.50", 443), TIMEOUT_MS)
-                    socket.soTimeout = TIMEOUT_MS
-                    socket.getOutputStream().write(byteArrayOf(0xEF.toByte()))
-                    socket.getOutputStream().flush()
-                }
-            }.onFailure { error = it.javaClass.simpleName }
-        }
-        return Result("Telegram", error.isEmpty(), elapsed, error.ifEmpty { "TCP 443" })
+    fun probeTelegram(candidate: CoreApi.Candidate, timeoutMs: Int = TELEGRAM_TIMEOUT_MS): Result {
+        val started = System.nanoTime()
+        val elapsed = Core.probeTelegram(candidate.provider, candidate.name, timeoutMs)
+        if (elapsed > 0) return Result("Telegram", true, elapsed, "MTProto resPQ")
+        val failedAfter = (System.nanoTime() - started) / 1_000_000L
+        return Result("Telegram", false, failedAfter, "Нет ответа MTProto")
     }
 
     companion object {
         private const val TIMEOUT_MS = 5_000
+        private const val TELEGRAM_TIMEOUT_MS = 2_500
         private const val MAX_READ = 64 * 1024
         private const val USER_AGENT = "Mozilla/5.0 (Android) butone-connectivity/1"
     }

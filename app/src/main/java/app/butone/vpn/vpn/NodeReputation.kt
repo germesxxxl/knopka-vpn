@@ -13,10 +13,9 @@ class NodeReputation(context: Context, private val network: String) {
         val key = key(node)
         val failures = prefs.getInt("${key}_failures", 0) + 1
         val pause = when (failures) {
-            1 -> 2 * 60_000L
-            2 -> 30 * 60_000L
-            3 -> 6 * 60 * 60_000L
-            else -> 24 * 60 * 60_000L
+            1 -> 90_000L
+            2 -> 5 * 60_000L
+            else -> 15 * 60_000L
         }
         prefs.edit()
             .putInt("${key}_failures", failures)
@@ -38,7 +37,15 @@ class NodeReputation(context: Context, private val network: String) {
         val editor = prefs.edit()
         for (key in listOf(network, transport).distinct()) {
             val ids = (listOf(node) + recentFor(key)).distinct().take(4)
-            editor.putString("recent_$key", ids.joinToString("|"))
+            editor.putString("verified_recent_$key", ids.joinToString("|"))
+        }
+        editor.apply()
+    }
+
+    fun forget(node: String) {
+        val editor = prefs.edit()
+        for (key in listOf(network, transport).distinct()) {
+            editor.putString("verified_recent_$key", recentFor(key).filterNot { it == node }.joinToString("|"))
         }
         editor.apply()
     }
@@ -46,11 +53,11 @@ class NodeReputation(context: Context, private val network: String) {
     fun recent(): List<String> = (recentFor(network) + recentFor(transport)).distinct()
 
     private fun recentFor(key: String) =
-        prefs.getString("recent_$key", "").orEmpty().split('|').filter { it.isNotEmpty() }
+        prefs.getString("verified_recent_$key", "").orEmpty().split('|').filter { it.isNotEmpty() }
 
     private fun cooldownUntil(node: String) = prefs.getLong("${key(node)}_until", 0L)
 
-    // Retry nodes rejected under the older, tighter probe timeouts.
-    private fun key(node: String) = "probes_v3_${network}_$node"
+    // Older versions penalized probes with different validation and search budgets.
+    private fun key(node: String) = "probes_v4_${network}_$node"
 
 }

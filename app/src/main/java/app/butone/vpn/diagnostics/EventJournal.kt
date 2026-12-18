@@ -139,13 +139,14 @@ class EventJournal(context: Context) {
 
         fun networkKind(context: Context): String {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return "unknown"
-            val caps = cm.allNetworks.asSequence()
-                .mapNotNull { cm.getNetworkCapabilities(it) }
-                .firstOrNull {
-                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                }
-                ?: cm.getNetworkCapabilities(cm.activeNetwork)
+            val caps = cm.activeNetwork?.let(cm::getNetworkCapabilities)
+                ?.takeUnless { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+                ?: cm.allNetworks.asSequence()
+                    .mapNotNull { cm.getNetworkCapabilities(it) }
+                    .firstOrNull {
+                        !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    }
                 ?: return "offline"
             return when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"

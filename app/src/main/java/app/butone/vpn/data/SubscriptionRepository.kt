@@ -114,11 +114,23 @@ class SubscriptionRepository(private val context: Context) {
         return InstalledUpdate(update.source, saved)
     }
 
+    /** A successful fetch of identical content does not need a provider reload. */
+    fun discardIfUnchanged(update: PendingUpdate): Boolean {
+        val active = providerFile(update.source)
+        if (!active.isFile || active.length() != update.candidate.length() ||
+            !active.readBytes().contentEquals(update.candidate.readBytes())
+        ) return false
+        markFresh(update.source)
+        discard(update)
+        return true
+    }
+
     fun commit(update: InstalledUpdate) {
         update.backup?.delete()
-        val stamp = stampFile(update.source)
-        stamp.writeText(System.currentTimeMillis().toString())
+        markFresh(update.source)
     }
+
+    private fun markFresh(source: Source) = stampFile(source).writeText(System.currentTimeMillis().toString())
 
     fun rollback(update: InstalledUpdate) {
         val target = providerFile(update.source)

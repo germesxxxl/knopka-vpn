@@ -84,9 +84,9 @@ class CoreApi(private val secret: String) {
      * A single captive-portal URL can fail while the tunnel is healthy. Require
      * independent destinations before treating the selected path as alive.
      */
-    suspend fun probeSelectedQuorum(): Boolean = kotlinx.coroutines.coroutineScope {
-        PROBE_TARGETS.map { (url, status) ->
-            async { measuredDelay("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}", "delay", url, status, 2500) != null }
+    suspend fun probeSelectedQuorum(candidate: Candidate): Boolean = kotlinx.coroutines.coroutineScope {
+        PROBE_TARGETS.indices.map { index ->
+            async { probeCandidate(candidate, index, 2500) != null }
         }.count { it.await() } >= 2
     }
 

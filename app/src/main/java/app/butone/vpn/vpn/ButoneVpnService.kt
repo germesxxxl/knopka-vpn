@@ -236,6 +236,10 @@ class ButoneVpnService : VpnService() {
             var since: Long? = null
             var selected: CoreApi.Candidate? = null
             var report: Deferred<ServiceHealthChecker.Report>? = null
+            var serviceReport: ServiceHealthChecker.Report? = null
+            var telegram: ServiceHealthChecker.Result? = null
+            var pendingNetwork: String? = null
+            var pendingNetworkAt = 0L
             var manual = false
             var message: String? = null
             var lastProbeAt = 0L
@@ -274,7 +278,7 @@ class ButoneVpnService : VpnService() {
                     return
                 }
                 val measured = candidate.copy(delayMs = result.delayMs)
-                verified[candidate.id] = HotStandby(measured, SystemClock.elapsedRealtime())
+                verified[candidate.id] = HotStandby(measured, SystemClock.elapsedRealtime(), result.telegram)
                 reputation.recordSuccess(candidate.id)
             }
 
@@ -289,7 +293,18 @@ class ButoneVpnService : VpnService() {
                 )))
             }
 
-            suspend fun promote(candidate: CoreApi.Candidate, byUser: Boolean): Boolean {
+            fun publishConnected(candidate: CoreApi.Candidate) {
+                val services = serviceReport?.results.orEmpty().filterNot { it.service == "Telegram" } +
+                    listOfNotNull(telegram)
+                VpnState.set(connectedStatus(candidate, services, verified.size, catalog.size, since))
+                nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+            }
+
+            suspend fun promote(
+                candidate: CoreApi.Candidate,
+                byUser: Boolean,
+                telegramCheck: ServiceHealthChecker.Result,
+            ): Boolean {
                 try {
                     providerMutationLock.withLock { api.selectNode(candidate.name) }
                 } catch (e: java.io.IOException) {
@@ -312,17 +327,12 @@ class ButoneVpnService : VpnService() {
                 selected = candidate
                 manual = byUser
                 report?.cancel()
-                report = async {
-                    checker.check().also { result ->
-                        journal.record(
-                            "service_probe",
-                            if (result.usable) "Сервер прошёл проверку сервисов" else "Сервер не прошёл проверку сервисов",
-                            mapOf("node" to CoreApi.prettyName(candidate.name), "result" to result.compact()),
-                        )
-                    }
-                }
-                reputation.remember(candidate.id)
-                verified[candidate.id] = HotStandby(candidate, SystemClock.elapsedRealtime())
+                serviceReport = null
+                telegram = telegramCheck
+                report = async { checker.check(telegramCheck) }
+                if (telegramCheck.ok) reputation.remember(candidate.id)
+                else reputation.forget(candidate.id)
+                verified[candidate.id] = HotStandby(candidate, SystemClock.elapsedRealtime(), telegramCheck)
                 since = since ?: System.currentTimeMillis()
                 searchStartedAtMs = 0L
                 nextPreferredRetryAt = 0L
@@ -337,9 +347,29 @@ class ButoneVpnService : VpnService() {
                 journal.record("vpn_ready", "Найден рабочий сервер", mapOf(
                     "node" to CoreApi.prettyName(candidate.name), "pool" to poolName(candidate.pool),
                     "latency" to candidate.delayMs, "manual" to byUser, "connect_ms" to searchTime,
-                    "protocol" to candidate.protocol, "checked" to search.checked.size,
+                    "protocol" to candidate.protocol, "provider" to candidate.provider,
+                    "telegram" to if (telegramCheck.ok) "ok" else "unavailable",
+                    "checked" to search.checked.size,
                     "candidates" to search.considered.size,
                 ))
+                return true
+            }
+
+            suspend fun consider(result: ProbeResult, penalizeFailure: Boolean): Boolean {
+                record(result, penalizeFailure)
+                val delayMs = result.delayMs ?: return false
+                val tg = result.telegram ?: return false
+                val candidate = result.candidate.copy(delayMs = delayMs)
+                if (!tg.ok) {
+                    if (delayMs < (search.fallback?.delayMs ?: Int.MAX_VALUE)) search.fallback = result
+                    return false
+                }
+                if (!promote(candidate, false, tg)) {
+                    verified.remove(candidate.id)
+                    return false
+                }
+                publishDirectory()
+                publishConnected(candidate)
                 return true
             }
 
@@ -349,13 +379,26 @@ class ButoneVpnService : VpnService() {
                     val now = SystemClock.elapsedRealtime()
                     val newNetwork = networkKey()
                     if (newNetwork != network) {
-                        journal.record("network_change", "Сеть изменилась")
+                        if (pendingNetwork != newNetwork) {
+                            pendingNetwork = newNetwork
+                            pendingNetworkAt = now
+                        }
+                        if (now - pendingNetworkAt < NETWORK_SETTLE_MS) {
+                            delay(250L)
+                            continue
+                        }
+                        journal.record("network_change", "Сеть изменилась", mapOf(
+                            "from" to network.substringBefore('_'), "to" to newNetwork.substringBefore('_'),
+                        ))
                         network = newNetwork
+                        Core.networkChanged()
                         reputation = NodeReputation(this@ButoneVpnService, network)
                         scan?.cancelAndJoin()
                         scan = null
                         report?.cancel()
                         report = null
+                        serviceReport = null
+                        telegram = null
                         verified.clear()
                         standbyAttempted.clear()
                         search = ServerSearch(network)
@@ -369,19 +412,33 @@ class ButoneVpnService : VpnService() {
                         lastSearchRefreshAt = 0
                         publishDirectory()
                     }
+                    pendingNetwork = null
                     val finishedScan = scan?.takeIf { it.isCompleted }
                     if (finishedScan != null) {
                         scan = null
                         val results = finishedScan.await()
-                        if (network == networkKey()) results.forEach { record(it) }
+                        if (network == networkKey()) {
+                            results.forEach { record(it) }
+                            if (telegram?.ok == false && !manual && choice == null) {
+                                for (result in results.filter { it.telegram?.ok == true }) {
+                                    if (consider(result, penalizeFailure = false)) break
+                                }
+                            }
+                        }
                     }
                     val revision = catalogRevision
                     if (catalogAt == 0L || revision != seenCatalogRevision || now - catalogAt >= CATALOG_POLL_MS) {
+                        val oldCatalog = catalog.mapTo(hashSetOf()) { it.id }
                         catalog = api.candidates(providers)
                         ensureActive()
                         catalogAt = now
                         seenCatalogRevision = revision
                         val configured = catalog.mapTo(hashSetOf()) { it.id }
+                        if (oldCatalog.isNotEmpty()) {
+                            search.fresh += configured.asSequence()
+                                .filterNot { it in oldCatalog || it in search.checked }
+                                .take((MAX_FRESH_CANDIDATES - search.fresh.size).coerceAtLeast(0)).toList()
+                        }
                         verified.keys.retainAll(configured)
                         standbyAttempted.retainAll(configured)
                         search.considered.retainAll(configured + search.checked)
@@ -412,18 +469,29 @@ class ButoneVpnService : VpnService() {
                         val routeChanged = api.currentNode() != current.name
                         if (!routeChanged && now - lastProbeAt >= interval) {
                             lastProbeAt = now
-                            if (api.probeSelectedQuorum()) {
+                            val reachability = api.probeSelectedQuorum(current)
+                            val tg = if (reachability) checker.probeTelegram(current, STANDARD_TELEGRAM_MS) else null
+                            if (network != networkKey()) continue
+                            if (reachability) {
+                                telegram = tg
+                                if (tg?.ok == true) reputation.remember(current.id)
+                                else reputation.forget(current.id)
                                 failures = 0
                                 suspected = false
                                 watchdog.reset()
-                                verified[current.id] = HotStandby(current, SystemClock.elapsedRealtime())
+                                verified[current.id] = HotStandby(current, SystemClock.elapsedRealtime(), tg)
                             } else failures++
                         }
                         val dead = failures >= if (suspected) TRAFFIC_FAILURES_BEFORE_SWITCH else QUICK_FAILURES_BEFORE_RECHECK
                         if (routeChanged || dead) {
                             report?.cancel()
                             report = null
-                            if (dead) reputation.recordFailure(current.id)
+                            serviceReport = null
+                            telegram = null
+                            if (dead) {
+                                reputation.recordFailure(current.id)
+                                reputation.forget(current.id)
+                            }
                             verified.remove(current.id)
                             if (dead) launch { runCatching { api.closeConnectionsThrough(current.name) } }
                             if (manual) message = "Ручной сервер недоступен. Включён автовыбор."
@@ -462,9 +530,8 @@ class ButoneVpnService : VpnService() {
                                 ensureActive()
                                 if (network == networkKey() && delayMs != null) {
                                     val candidate = target.candidate.copy(delayMs = delayMs)
-                                    val applied = promote(candidate, true)
-                                    if (applied) record(ProbeResult(candidate, delayMs))
-                                    else {
+                                    val tg = checker.probeTelegram(candidate, STANDARD_TELEGRAM_MS)
+                                    if (!promote(candidate, true, tg)) {
                                         verified.remove(id)
                                         message = "Сервер исчез из списка. Текущее соединение сохранено."
                                     }
@@ -477,17 +544,33 @@ class ButoneVpnService : VpnService() {
                     }
 
                     if (selected == null) {
-                        val ordered = rankedCandidates(catalog, reputation, verified, search.checked)
+                        val eligible = rankedCandidates(catalog, reputation, verified, search.checked)
+                        val ordered = (eligible.filter { it.id in search.fresh } +
+                            eligible.take((MAX_SEARCH_CANDIDATES - search.checked.size).coerceAtLeast(0)))
+                            .distinctBy { it.id }
                         search.considered += ordered.map { it.id }
                         val elapsed = now - ensureSearchStartedAt()
+                        val fallback = search.fallback
+                        if (fallback != null && (elapsed >= FAST_SEARCH_MS || ordered.isEmpty())) {
+                            search.fallback = null
+                            val verifiedAt = verified[fallback.candidate.id]?.checkedAt ?: 0L
+                            val candidate = fallback.candidate.copy(delayMs = checkNotNull(fallback.delayMs))
+                            if (now - verifiedAt <= FALLBACK_FRESH_MS &&
+                                promote(candidate, false, checkNotNull(fallback.telegram))
+                            ) {
+                                publishDirectory()
+                                publishConnected(candidate)
+                                continue
+                            }
+                        }
                         if (!BuildConfig.IS_TV && !search.diagnosed && elapsed >= FAST_SEARCH_MS && catalog.isNotEmpty()) {
                             search.diagnosed = true
-                            val available = (ordered + catalog).distinctBy { it.id }
+                            val available = (ordered + eligible + catalog).distinctBy { it.id }
                             val diverse = available.distinctBy { it.provider to it.protocol }
                             val sample = (diverse + available).distinctBy { it.id }.take(DIAGNOSTIC_SAMPLE_SIZE)
                             connecting(
                                 "Проверяем DNS, соединение и HTTPS на нескольких серверах",
-                                ConnectionStage.CHECKING_NETWORK,
+                                ConnectionStage.BACKGROUND_SEARCH,
                             )
                             journal.record("probe_diagnostic_start", "Начата диагностика подключения", mapOf(
                                 "profiles" to sample.size, "transport" to network.substringBefore('_'),
@@ -507,21 +590,18 @@ class ButoneVpnService : VpnService() {
                             val working = results.mapNotNull { result ->
                                 result.delayMs?.let { result.candidate.copy(delayMs = it) }
                             }.sortedBy { it.delayMs }
-                            for (candidate in working) {
-                                if (promote(candidate, false)) {
-                                    record(ProbeResult(candidate, candidate.delayMs))
-                                    break
+                            val verifiedServices = working.map { candidate ->
+                                async {
+                                    ProbeResult(candidate, candidate.delayMs,
+                                        checker.probeTelegram(candidate, STANDARD_TELEGRAM_MS))
                                 }
-                            }
-                            if (selected != null) {
-                                publishDirectory()
-                                val candidate = checkNotNull(selected)
-                                VpnState.set(connectedStatus(candidate, null, verified.size, catalog.size, since))
-                                nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+                            }.awaitAll()
+                            for (result in verifiedServices) {
+                                if (consider(result, penalizeFailure = false)) break
                             }
                             continue
                         }
-                        val background = elapsed >= FOREGROUND_SEARCH_MS
+                        val background = elapsed >= FAST_SEARCH_MS
                         if (background && ordered.isNotEmpty() && now < search.nextBatchAt) {
                             connecting(
                                 "Продолжаем проверку в фоне. VPN можно отключить кнопкой.",
@@ -544,13 +624,14 @@ class ButoneVpnService : VpnService() {
                         if (candidates.isEmpty()) {
                             if (nextPreferredRetryAt == 0L) {
                                 nextPreferredRetryAt = now + PREFERRED_RETRY_MS
-                                journal.record("search_exhausted", "Рабочий сервер не найден", mapOf(
+                                val limitReached = search.checked.size >= MAX_SEARCH_CANDIDATES
+                                journal.record("search_exhausted", "Рабочий сервер не найден в этой попытке", mapOf(
                                     "checked" to search.checked.size, "candidates" to search.considered.size,
-                                    "catalog" to catalog.size,
+                                    "catalog" to catalog.size, "reason" to if (limitReached) "budget" else "no_eligible",
                                 ))
                             }
                             connecting(
-                                "Ждём новых серверов или смены сети. VPN можно отключить кнопкой.",
+                                "Подходящий сервер пока не найден. Ждём обновления списка или смены сети.",
                                 ConnectionStage.WAITING_FOR_SERVERS,
                             )
                             if (lastSearchRefreshAt == 0L || now - lastSearchRefreshAt >= SEARCH_REFRESH_INTERVAL_MS) {
@@ -566,7 +647,7 @@ class ButoneVpnService : VpnService() {
                             }
                             val detail = when {
                                 retrying -> "Перепроверяем недавно работавшие серверы"
-                                background -> "Проверяем оставшиеся серверы в фоне"
+                                background -> "Проверяем приоритетные серверы в фоне"
                                 fast -> "Проверяем недавние серверы и резерв"
                                 else -> "Проверяем остальные серверы"
                             }
@@ -575,27 +656,20 @@ class ButoneVpnService : VpnService() {
                             search.considered += batch.map { it.id }
                             connecting(detail, stage)
                             probeBatch(
-                                api, batch, SEARCH_PARALLELISM,
+                                api, checker, batch, SEARCH_WINDOW,
                                 timeoutMs = if (fast) FAST_PROBE_MS else STANDARD_PROBE_MS,
-                                retryProbe = fast || retrying,
+                                telegramTimeoutMs = if (fast) FAST_TELEGRAM_MS else STANDARD_TELEGRAM_MS,
+                                retryProbe = retrying,
                             ) { result ->
                                 if (network != networkKey()) return@probeBatch true
                                 search.checked += result.candidate.id
-                                record(result, penalizeFailure = !fast && !retrying)
-                                if (result.delayMs == null) {
-                                    connecting(detail, stage)
-                                    return@probeBatch false
-                                }
-                                val candidate = result.candidate.copy(delayMs = result.delayMs)
-                                val applied = promote(candidate, false)
-                                ensureActive()
-                                if (applied) {
-                                    publishDirectory()
-                                    VpnState.set(connectedStatus(candidate, null, verified.size, catalog.size, since))
-                                    nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
-                                } else {
-                                    verified.remove(candidate.id)
-                                    connecting(detail, stage)
+                                val applied = consider(result, penalizeFailure = !fast && !retrying)
+                                if (!applied) {
+                                    if (SystemClock.elapsedRealtime() - ensureSearchStartedAt() >= FAST_SEARCH_MS) {
+                                        connecting("Проверяем приоритетные серверы в фоне", ConnectionStage.BACKGROUND_SEARCH)
+                                    } else {
+                                        connecting(detail, stage)
+                                    }
                                 }
                                 applied
                             }
@@ -607,7 +681,9 @@ class ButoneVpnService : VpnService() {
                         val batch = other.take(STANDBY_BATCH)
                         if (batch.isNotEmpty()) {
                             standbyAttempted += batch.map { it.id }
-                            scan = async { probeBatch(api, batch, STANDBY_BATCH, STANDARD_PROBE_MS) }
+                            scan = async {
+                                probeBatch(api, checker, batch, STANDBY_BATCH, STANDARD_PROBE_MS, STANDARD_TELEGRAM_MS)
+                            }
                         } else {
                             standbyAttempted.clear()
                         }
@@ -617,9 +693,21 @@ class ButoneVpnService : VpnService() {
                     ensureActive()
                     publishDirectory()
                     selected?.let { candidate ->
-                        val services = report?.takeIf { it.isCompleted }?.await()
-                        VpnState.set(connectedStatus(candidate, services, VpnState.directory.value.servers.size, catalog.size, since))
-                        nm.notify(NOTIFICATION_ID, notification(getString(R.string.app_name), "Подключено · ${CoreApi.prettyName(candidate.name)}"))
+                        val finishedReport = report?.takeIf { it.isCompleted }
+                        if (finishedReport != null) {
+                            report = null
+                            val services = finishedReport.await()
+                            if (network == networkKey() && api.currentNode() == candidate.name) {
+                                serviceReport = services
+                                journal.record(
+                                    "service_probe",
+                                    if (services.usable) "Сервер прошёл проверку сервисов" else "Сервер не прошёл проверку сервисов",
+                                    mapOf("node" to CoreApi.prettyName(candidate.name), "provider" to candidate.provider,
+                                        "result" to services.compact()),
+                                )
+                            }
+                        }
+                        publishConnected(candidate)
                     }
                     errors = 0
                 } catch (e: TunnelActivationFailure) {
@@ -659,18 +747,30 @@ class ButoneVpnService : VpnService() {
     private class ServerSearch(val network: String) {
         val checked = mutableSetOf<String>()
         val considered = mutableSetOf<String>()
+        val fresh = linkedSetOf<String>()
+        var fallback: ProbeResult? = null
         var nextBatchAt = 0L
         var diagnosed = false
     }
 
-    private data class HotStandby(val candidate: CoreApi.Candidate, val checkedAt: Long)
-    private data class ProbeResult(val candidate: CoreApi.Candidate, val delayMs: Int?)
+    private data class HotStandby(
+        val candidate: CoreApi.Candidate,
+        val checkedAt: Long,
+        val telegram: ServiceHealthChecker.Result?,
+    )
+    private data class ProbeResult(
+        val candidate: CoreApi.Candidate,
+        val delayMs: Int?,
+        val telegram: ServiceHealthChecker.Result? = null,
+    )
 
     private suspend fun probeBatch(
         api: CoreApi,
+        checker: ServiceHealthChecker,
         candidates: List<CoreApi.Candidate>,
         parallelism: Int,
         timeoutMs: Int,
+        telegramTimeoutMs: Int,
         retryProbe: Boolean = false,
         onResult: suspend (ProbeResult) -> Boolean = { false },
     ): List<ProbeResult> = coroutineScope {
@@ -685,7 +785,9 @@ class ButoneVpnService : VpnService() {
                 val first = index % 3
                 val delayMs = api.probeCandidate(candidate, first, timeoutMs)
                     ?: if (retryProbe) api.probeCandidate(candidate, first + 1, STANDARD_PROBE_MS) else null
-                finished.send(ProbeResult(candidate, delayMs))
+                ensureActive()
+                val telegram = delayMs?.let { checker.probeTelegram(candidate, telegramTimeoutMs) }
+                finished.send(ProbeResult(candidate, delayMs, telegram))
             }
         }
         repeat(parallelism) { launchNext() }
@@ -713,17 +815,21 @@ class ButoneVpnService : VpnService() {
         val valid = catalog.filterNot { it.id in attempted || reputation.isCoolingDown(it.id) }
         val preferred = (verified.values
             .filter { SystemClock.elapsedRealtime() - it.checkedAt < VERIFIED_FRESH_MS }
+            .filter { it.telegram?.ok == true }
             .sortedBy { it.candidate.delayMs }.take(2).map { it.candidate.id } + reputation.recent()).distinct()
         val byId = valid.associateBy { it.id }
         val priority = preferred.mapNotNull(byId::get)
         val (primary, fallback) = valid.filterNot { it.id in preferred }
             .partition { it.pool == 0 && it.provider != "ru_vless_full" }
-        val groups = (primary + fallback)
+        val diversified = (primary + fallback)
             .sortedBy { it.protocol in setOf("Hysteria2", "Tuic", "WireGuard") }
+        val firstOfProtocol = diversified.groupBy { it.protocol }.values.map { it.first() }
+        val seeded = firstOfProtocol.mapTo(hashSetOf()) { it.id }
+        val groups = diversified.filterNot { it.id in seeded }
             .groupBy { it.provider to it.protocol }
             .values.map { ArrayDeque(it) }
         val activeGroups = ArrayDeque(groups)
-        val order = priority.toMutableList()
+        val order = (priority + firstOfProtocol).toMutableList()
         while (activeGroups.isNotEmpty()) {
             val group = activeGroups.removeFirst()
             order += group.removeFirst()
@@ -747,15 +853,15 @@ class ButoneVpnService : VpnService() {
     }
 
     private fun connectedStatus(
-        candidate: CoreApi.Candidate, report: ServiceHealthChecker.Report?, alive: Int, total: Int, since: Long?,
+        candidate: CoreApi.Candidate, services: List<ServiceHealthChecker.Result>, alive: Int, total: Int, since: Long?,
     ) = VpnStatus.Connected(
         node = CoreApi.prettyName(candidate.name),
         delayMs = candidate.delayMs,
         alive = alive,
         total = total,
-        serviceOk = report?.okCount ?: 0,
+        serviceOk = services.count { it.ok },
         serviceTotal = 4,
-        services = report?.results.orEmpty().map { ServiceAvailability(it.service, it.ok, it.latencyMs) },
+        services = services.map { ServiceAvailability(it.service, it.ok, it.latencyMs) },
         pool = poolName(candidate.pool),
         since = since,
     )
@@ -861,6 +967,7 @@ class ButoneVpnService : VpnService() {
 
                 currentCoroutineContext().ensureActive()
                 val installed = try {
+                    if (repo.discardIfUnchanged(update)) continue
                     repo.install(update)
                 } catch (e: Exception) {
                     repo.discard(update)
@@ -930,13 +1037,17 @@ class ButoneVpnService : VpnService() {
         private const val QUICK_FAILURES_BEFORE_RECHECK = 3
         private const val TRAFFIC_FAILURES_BEFORE_SWITCH = 2
         private const val FAST_SEARCH_MS = 10_000L
+        private const val NETWORK_SETTLE_MS = 1_000L
         private const val DIAGNOSTIC_SAMPLE_SIZE = 4
-        private const val FOREGROUND_SEARCH_MS = 35_000L
         private const val BACKGROUND_SEARCH_INTERVAL_MS = 4_000L
         private const val FAST_PROBE_MS = 1_800
         private const val STANDARD_PROBE_MS = 3_000
-        private const val SEARCH_PARALLELISM = 16
-        private const val SEARCH_WINDOW = 24
+        private const val FAST_TELEGRAM_MS = 1_600
+        private const val STANDARD_TELEGRAM_MS = 2_500
+        private const val FALLBACK_FRESH_MS = 15_000L
+        private const val SEARCH_WINDOW = 12
+        private const val MAX_SEARCH_CANDIDATES = 72
+        private const val MAX_FRESH_CANDIDATES = 24
         private const val PREFERRED_RETRY_MS = 60_000L
         private const val PREFERRED_RETRY_COUNT = 4
         private const val STANDBY_BATCH = 3
