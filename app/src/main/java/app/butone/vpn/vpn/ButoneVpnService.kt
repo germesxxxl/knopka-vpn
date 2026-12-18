@@ -434,9 +434,11 @@ class ButoneVpnService : VpnService() {
                         catalogAt = now
                         seenCatalogRevision = revision
                         val configured = catalog.mapTo(hashSetOf()) { it.id }
+                        search.fresh.retainAll(configured)
+                        search.fresh.removeAll(search.checked)
                         if (oldCatalog.isNotEmpty()) {
-                            search.fresh += configured.asSequence()
-                                .filterNot { it in oldCatalog || it in search.checked }
+                            search.fresh += catalog.asSequence().map { it.id }
+                                .filterNot { it in oldCatalog || it in search.checked || it in search.planned }
                                 .take((MAX_FRESH_CANDIDATES - search.fresh.size).coerceAtLeast(0)).toList()
                         }
                         verified.keys.retainAll(configured)
@@ -543,10 +545,29 @@ class ButoneVpnService : VpnService() {
                         }
                     }
 
+                    if (selected != null && telegram?.ok == false && !manual && choice == null) {
+                        val reserve = verified.values
+                            .filter { it.telegram?.ok == true && it.candidate.id != selected?.id &&
+                                now - it.checkedAt < VERIFIED_FRESH_MS }
+                            .minByOrNull { it.candidate.delayMs }
+                        if (reserve != null) {
+                            val candidate = reserve.candidate
+                            val latency = async { api.probeCandidate(candidate, SECOND_DESTINATION, FAST_PROBE_MS) }
+                            val tg = async { checker.probeTelegram(candidate, FAST_TELEGRAM_MS) }
+                            val result = ProbeResult(candidate, latency.await(), tg.await())
+                            if (network != networkKey()) continue
+                            if (result.telegram?.ok == true) consider(result, penalizeFailure = false)
+                            else record(result, penalizeFailure = false)
+                        }
+                    }
+
                     if (selected == null) {
                         val eligible = rankedCandidates(catalog, reputation, verified, search.checked)
-                        val ordered = (eligible.filter { it.id in search.fresh } +
-                            eligible.take((MAX_SEARCH_CANDIDATES - search.checked.size).coerceAtLeast(0)))
+                        planExploration(search, eligible, reputation)
+                        val byId = eligible.associateBy { it.id }
+                        val planned = search.planned.mapNotNull(byId::get)
+                        val ordered = (planned.take(SEARCH_WINDOW) +
+                            search.fresh.mapNotNull(byId::get) + planned.drop(SEARCH_WINDOW))
                             .distinctBy { it.id }
                         search.considered += ordered.map { it.id }
                         val elapsed = now - ensureSearchStartedAt()
@@ -747,7 +768,9 @@ class ButoneVpnService : VpnService() {
     private class ServerSearch(val network: String) {
         val checked = mutableSetOf<String>()
         val considered = mutableSetOf<String>()
+        val planned = linkedSetOf<String>()
         val fresh = linkedSetOf<String>()
+        var explorationOffset: Int? = null
         var fallback: ProbeResult? = null
         var nextBatchAt = 0L
         var diagnosed = false
@@ -836,6 +859,29 @@ class ButoneVpnService : VpnService() {
             if (group.isNotEmpty()) activeGroups.addLast(group)
         }
         return order
+    }
+
+    private fun planExploration(
+        search: ServerSearch,
+        eligible: List<CoreApi.Candidate>,
+        reputation: NodeReputation,
+    ) {
+        val slots = MAX_SEARCH_CANDIDATES - search.planned.size
+        if (slots <= 0) return
+        val candidates = eligible.filterNot { it.id in search.planned || it.id in search.fresh }
+        val priority = candidates.take(minOf(slots, (SEARCH_WINDOW - search.planned.size).coerceAtLeast(0)))
+        search.planned += priority.map { it.id }
+        val tail = candidates.drop(priority.size)
+        val count = minOf(slots - priority.size, tail.size)
+        if (count == 0) return
+        // The first wave keeps the best-known choices. Sample the whole
+        // remaining catalogue and shift the sample on the next search.
+        val offset = search.explorationOffset
+            ?: reputation.nextExplorationOffset().also { search.explorationOffset = it }
+        repeat(count) { index ->
+            val position = (offset + index * tail.size / count) % tail.size
+            search.planned += tail[position].id
+        }
     }
 
     private fun networkKey(): String {

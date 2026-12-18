@@ -52,6 +52,13 @@ class NodeReputation(context: Context, private val network: String) {
 
     fun recent(): List<String> = (recentFor(network) + recentFor(transport)).distinct()
 
+    fun nextExplorationOffset(): Int {
+        val key = "exploration_offset_$transport"
+        val offset = prefs.getInt(key, 0).coerceIn(0, 65_535)
+        prefs.edit().putInt(key, (offset + 1) % 65_536).apply()
+        return offset
+    }
+
     private fun recentFor(key: String) =
         prefs.getString("verified_recent_$key", "").orEmpty().split('|').filter { it.isNotEmpty() }
 
