@@ -195,7 +195,13 @@ class SubscriptionRepository(private val context: Context) {
         }
         val approvedCache by lazy { cached?.let { prepareProvider(source, it) } }
         if (bundleTimestamp > cachedAt || approvedCache == null) {
-            val approvedAsset = runCatching {
+            // Only immutable assets in the signed APK are prevalidated. Never
+            // bypass the filter for network downloads or unrecognized caches.
+            val bundled = if (BuildConfig.IS_TV) null else runCatching {
+                context.assets.open("validated-subs/${source.id}.yaml").use(::readProvider)
+                    .takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            val approvedAsset = bundled ?: runCatching {
                 val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
                 prepareProvider(source, asset)
             }.getOrNull()

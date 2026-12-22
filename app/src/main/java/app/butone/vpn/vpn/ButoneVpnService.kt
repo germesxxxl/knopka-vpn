@@ -644,7 +644,8 @@ class ButoneVpnService : VpnService() {
                                 continue
                             }
                         }
-                        if (!BuildConfig.IS_TV && !search.diagnosed && elapsed >= FAST_SEARCH_MS && catalog.isNotEmpty()) {
+                        if (!BuildConfig.IS_TV && !search.diagnosed && elapsed >= FAST_SEARCH_MS &&
+                            search.checked.isNotEmpty() && catalog.isNotEmpty()) {
                             search.diagnosed = true
                             val available = ordered
                             if (available.isEmpty()) continue

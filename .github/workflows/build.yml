@@ -90,6 +90,17 @@ jobs:
       - name: Bundle rule sets and server snapshot
         run: bash scripts/fetch-assets.sh
 
+      - name: Validate bundled phone profiles before install
+        working-directory: core
+        env:
+          PHONE_ONLY: ${{ inputs.phone_only }}
+        run: |
+          go run -mod=mod ./cmd/phone-snapshot
+          if [[ "$PHONE_ONLY" == true ]]; then
+            # The phone reads only the validated assets in this build.
+            rm -f ../app/src/main/assets/subs/*.yaml
+          fi
+
       - name: Decode signing key
         id: sign
         env:

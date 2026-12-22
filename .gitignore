@@ -1,6 +1,7 @@
 .gradle/
 build/
 local.properties
+app/src/phone/assets/validated-subs/
 *.keystore
 *.jks
 .idea/
