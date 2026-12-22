@@ -160,9 +160,14 @@ class SubscriptionRepository(private val context: Context) {
     private fun prepareProvider(source: Source, body: ByteArray): ByteArray? {
         if (body.isEmpty() || body.size > MAX_DOWNLOAD_BYTES) return null
         val reserve = source.id == "fox_reserve"
+        val limit = when {
+            BuildConfig.IS_TV && reserve -> 64L
+            !BuildConfig.IS_TV && source.id == "global_reserve" -> 3_000L
+            else -> 2_000L
+        }
         return runCatching {
             Core.filterProvider(
-                String(body, Charsets.UTF_8), if (reserve) 64L else 2_000L,
+                String(body, Charsets.UTF_8), limit,
                 reserve || !BuildConfig.IS_TV,
             ).toByteArray(Charsets.UTF_8)
         }.getOrNull()

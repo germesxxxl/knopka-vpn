@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 
@@ -36,6 +37,7 @@ type endpointDiagnosis struct {
 }
 
 type proxyDiagnosis struct {
+	country string
 	endpointDiagnosis
 	Target string `json:"target"`
 	Proxy  string `json:"proxy"`
@@ -166,6 +168,9 @@ func checkProxyHTTPS(ctx context.Context, proxy C.Proxy, target string, expected
 	result.HTTP = response.StatusCode
 	if response.StatusCode == expected {
 		result.HTTPS = "ok"
+		if target == countryURL {
+			result.country = traceCountry(response.Body)
+		}
 		result.Delay = max(1, time.Since(started).Milliseconds())
 	} else {
 		result.HTTPS = "unexpected_status"
@@ -198,4 +203,36 @@ func probeError(err error) string {
 	default:
 		return "failed"
 	}
+}
+
+const countryURL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+// ExitCountry runs on the selected provider connection only. No direct
+// fallback, redirects, cookies or persistence of the trace or exit address.
+func ExitCountry(provider, name string) string {
+	source := tunnel.Providers()[provider]
+	if source == nil {
+		return ""
+	}
+	for _, proxy := range source.Proxies() {
+		if proxy.Name() == name {
+			ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+			defer cancel()
+			var result proxyDiagnosis
+			checkProxyHTTPS(ctx, proxy, countryURL, http.StatusOK, &result)
+			return result.country
+		}
+	}
+	return ""
+}
+
+func traceCountry(body io.Reader) string {
+	scanner := bufio.NewScanner(io.LimitReader(body, 4096))
+	for scanner.Scan() {
+		if code, ok := strings.CutPrefix(scanner.Text(), "loc="); ok && len(code) == 2 &&
+			code[0] >= 'A' && code[0] <= 'Z' && code[1] >= 'A' && code[1] <= 'Z' {
+			return code
+		}
+	}
+	return ""
 }

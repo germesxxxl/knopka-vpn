@@ -2,6 +2,7 @@ package core
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -117,5 +118,16 @@ func TestFilterProviderDeduplicatesBeforeLimit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(names, []string{"first", "other"}) {
 		t.Fatalf("selected profiles: %v", names)
+	}
+}
+
+func TestOversubscribedProvider(t *testing.T) {
+	const row = "- {name: one, type: trojan, server: example.org, port: 443, password: one}\n"
+	large := "proxies:\n" + strings.Repeat(row, 2616)
+	if got, err := FilterProvider(large, 2, true); err != nil || strings.Count(got, " [#") != 1 {
+		t.Fatalf("oversubscribed feed should filter and deduplicate: %v", err)
+	}
+	if _, err := FilterProvider("proxies:\n"+strings.Repeat(row, 5001), 2, true); err == nil {
+		t.Fatal("unbounded input")
 	}
 }

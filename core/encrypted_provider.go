@@ -32,8 +32,8 @@ func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) 
 	if err := yaml.Unmarshal([]byte(data), &document); err != nil {
 		return "", errors.New("invalid provider YAML")
 	}
-	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 2000 {
-		return "", errors.New("provider must contain 1..2000 proxies")
+	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 5000 {
+		return "", errors.New("provider must contain 1..5000 proxies")
 	}
 	accepted := document.Proxies[:0]
 	seen := make(map[string]bool)
