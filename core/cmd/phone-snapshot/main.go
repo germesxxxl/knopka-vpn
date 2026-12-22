@@ -24,18 +24,11 @@ func main() {
 	for _, path := range files {
 		base := filepath.Base(path)
 		id := strings.TrimSuffix(base, ".yaml")
-		limit := 2000
-		switch id {
-		case "global_reserve":
-			limit = 3000
-		case "free_nodes":
-			limit = 1200
-		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			panic(err)
 		}
-		filtered, err := core.FilterPhoneProvider(string(raw), limit, id == "free_nodes")
+		filtered, err := core.FilterPhoneProvider(string(raw))
 		if err != nil {
 			fmt.Printf("%s: snapshot unavailable\n", id)
 			continue

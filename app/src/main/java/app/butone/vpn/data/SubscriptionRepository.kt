@@ -170,16 +170,10 @@ class SubscriptionRepository(private val context: Context) {
     private fun prepareProvider(source: Source, body: ByteArray): ByteArray? {
         if (body.isEmpty() || body.size > MAX_DOWNLOAD_BYTES) return null
         val reserve = source.id == "fox_reserve"
-        val limit = when {
-            BuildConfig.IS_TV && reserve -> 64L
-            source.id == "free_nodes" -> 1_200L
-            !BuildConfig.IS_TV && source.id == "global_reserve" -> 3_000L
-            else -> 2_000L
-        }
         return runCatching {
             val text = String(body, Charsets.UTF_8)
-            val filtered = if (BuildConfig.IS_TV) Core.filterProvider(text, limit, reserve)
-                else Core.filterPhoneProvider(text, limit, source.id == "free_nodes")
+            val filtered = if (BuildConfig.IS_TV) Core.filterProvider(text, if (reserve) 64L else 2_000L, reserve)
+                else Core.filterPhoneProvider(text)
             filtered.toByteArray(Charsets.UTF_8)
         }.getOrNull()
     }
@@ -259,7 +253,7 @@ class SubscriptionRepository(private val context: Context) {
 
     companion object {
         private const val TAG = "Subscriptions"
-        private const val MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
+        private val MAX_DOWNLOAD_BYTES = (if (BuildConfig.IS_TV) 2 else 8) * 1024 * 1024
         const val MAX_AGE_MS = 3 * 60 * 60 * 1000L
         val RULE_FILES = listOf("category-ru.mrs", "geoip-ru.mrs")
     }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -25,19 +24,24 @@ func FilterEncryptedProvider(data string) (string, error) {
 // FilterProvider assigns stable identities and keeps only the requested number
 // of distinct profiles. TV can retain its existing protocol compatibility.
 func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) {
-	return filterProvider(data, limit, encryptedOnly, false, false)
+	return filterProvider(data, limit, encryptedOnly, false)
 }
 
 // FilterPhoneProvider drops individual entries rejected by Mihomo so that
 // one bad configuration cannot invalidate the entire snapshot.
-func FilterPhoneProvider(data string, limit int, diverse bool) (string, error) {
-	return filterProvider(data, limit, true, true, diverse)
+func FilterPhoneProvider(data string) (string, error) {
+	return filterProvider(data, 0, true, true)
 }
 
-func filterProvider(data string, limit int, encryptedOnly, validate, diverse bool) (string, error) {
-	const maxProviderBytes = 2 * 1024 * 1024
+func filterProvider(data string, limit int, encryptedOnly, validate bool) (string, error) {
+	// Keep a memory guard on untrusted YAML, independent of how many
+	// distinct encrypted routes the phone can use.
+	maxProviderBytes := 2 * 1024 * 1024
+	if validate {
+		maxProviderBytes = 8 * 1024 * 1024
+	}
 	if len(data) == 0 || len(data) > maxProviderBytes {
-		return "", errors.New("provider size is outside 1..2097152 bytes")
+		return "", errors.New("invalid provider size")
 	}
 	var document struct {
 		Proxies []map[string]any `yaml:"proxies"`
@@ -45,17 +49,9 @@ func filterProvider(data string, limit int, encryptedOnly, validate, diverse boo
 	if err := yaml.Unmarshal([]byte(data), &document); err != nil {
 		return "", errors.New("invalid provider YAML")
 	}
-	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 8000 {
-		return "", errors.New("provider must contain 1..8000 proxies")
+	if len(document.Proxies) == 0 || (!validate && (limit < 1 || len(document.Proxies) > 8000)) {
+		return "", errors.New("invalid provider entry count")
 	}
-	if diverse {
-		// The long backup feed groups some transports at the very end.
-		sort.SliceStable(document.Proxies, func(i, j int) bool {
-			return stringField(document.Proxies[i], "type") == "hysteria2" &&
-				stringField(document.Proxies[j], "type") != "hysteria2"
-		})
-	}
-	hosts := make(map[string]bool)
 	accepted := document.Proxies[:0]
 	seen := make(map[string]bool)
 	for _, item := range document.Proxies {
@@ -93,10 +89,6 @@ func filterProvider(data string, limit int, encryptedOnly, validate, diverse boo
 		seen[id] = true
 		proxy["name"] = name + " [#" + id + "]"
 		host := strings.ToLower(strings.TrimSuffix(stringField(proxy, "server"), "."))
-		group := stringField(proxy, "type") + "|" + host
-		if diverse && hosts[group] {
-			continue
-		}
 		if validate {
 			if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 				continue
@@ -111,9 +103,8 @@ func filterProvider(data string, limit int, encryptedOnly, validate, diverse boo
 			}
 			_ = parsed.Close()
 		}
-		hosts[group] = true
 		accepted = append(accepted, proxy)
-		if len(accepted) == limit {
+		if limit > 0 && len(accepted) == limit {
 			break
 		}
 	}

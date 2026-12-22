@@ -29,7 +29,7 @@ curl -fsSL --retry 3 -o "$A/subs/global_reserve.yaml" \
 grep -q '^proxies:' "$A/subs/global_reserve.yaml" || { echo "bad list: global_reserve" >&2; exit 1; }
 echo "global_reserve: $(grep -c '^  - name:\|^- name:' "$A/subs/global_reserve.yaml" || true) entries"
 
-if curl -fsSL --max-time 15 --max-filesize 2097152 -o "$A/subs/fox_reserve.yaml" \
+if curl -fsSL --max-time 15 --max-filesize 8388608 -o "$A/subs/fox_reserve.yaml" \
   "https://sub.foxdetector.com/en/top500/clash.yaml" &&
   grep -q '^proxies:' "$A/subs/fox_reserve.yaml"; then
   echo "fox_reserve: optional snapshot downloaded"
@@ -41,7 +41,7 @@ fi
 # Optional public subscriptions. Routing directives are discarded on import.
 optional_snapshot() {
   local dest="$A/subs/$1.yaml"
-  if curl -fsSL --proto '=https' --max-time 25 --max-filesize 2097152 -A 'clash.meta' -o "$dest" "$2" &&
+  if curl -fsSL --proto '=https' --max-time 25 --max-filesize 8388608 -A 'clash.meta' -o "$dest" "$2" &&
     grep -q '^proxies:' "$dest"; then
     echo "$1: optional snapshot downloaded"
   else

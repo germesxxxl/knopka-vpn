@@ -20,7 +20,7 @@ const (
 	telegramNonceSize       = 16
 	telegramMessageHeader   = 20
 	telegramMaxFrameBytes   = 1024
-	telegramMaxProbeTimeout = 5000
+	telegramMaxProbeTimeout = 8000
 )
 
 // ProbeTelegram measures a Telegram exchange through one provider proxy, without

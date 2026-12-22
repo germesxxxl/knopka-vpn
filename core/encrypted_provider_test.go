@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -139,8 +140,24 @@ func TestPhoneProviderSkipsInvalidEntries(t *testing.T) {
 - {name: valid, type: trojan, server: example.org, port: 443, password: one}
 - {name: samehost, type: trojan, server: example.org, port: 443, password: two}
 `
-	got, err := FilterPhoneProvider(input, 100, true)
-	if err != nil || strings.Count(got, " [#") != 1 || !strings.Contains(got, "valid [#") {
+	got, err := FilterPhoneProvider(input)
+	if err != nil || strings.Count(got, " [#") != 2 || !strings.Contains(got, "valid [#") || !strings.Contains(got, "samehost [#") {
 		t.Fatalf("unexpected phone filter result: %v %s", err, got)
+	}
+}
+
+func TestPhoneKeepsWholeFeed(t *testing.T) {
+	var input strings.Builder
+	input.WriteString("proxies:\n")
+	for i := 0; i < 8001; i++ {
+		fmt.Fprintf(&input, "- {name: n%d, type: trojan, server: example.org, port: %d, password: test}\n", i, 10000+i)
+	}
+	input.WriteString("- {name: duplicate, type: trojan, server: example.org, port: 10000, password: test}\n")
+	got, err := FilterPhoneProvider(input.String())
+	if err != nil || strings.Count(got, " [#") != 8001 || !strings.Contains(got, "n8000 [#") {
+		t.Fatalf("phone discarded unique routes: %v", err)
+	}
+	if _, err := FilterPhoneProvider(strings.Repeat("x", 8*1024*1024+1)); err == nil {
+		t.Fatal("oversized input was not rejected")
 	}
 }
