@@ -38,23 +38,42 @@ internal object SearchOrder {
         return ordered.values.toList()
     }
 
-    fun extend(
-        planned: MutableSet<String>, fresh: Set<String>, eligible: List<CoreApi.Candidate>,
-        budget: Int, head: Int, offset: Int,
-    ) {
-        val slots = budget - planned.size
-        if (slots <= 0) return
-        val candidates = eligible.filterNot { it.id in planned || it.id in fresh }
-        val priority = candidates.take(minOf(slots, (head - planned.size).coerceAtLeast(0)))
-        planned += priority.map { it.id }
-        val tail = candidates.drop(priority.size)
-        val count = minOf(slots - priority.size, tail.size)
-        if (count == 0) return
-        // The first wave keeps the best-known choices. Sample the whole
-        // remaining catalogue and shift the sample on the next search.
-        repeat(count) { index ->
-            val position = (offset + index * tail.size / count) % tail.size
-            planned += tail[position].id
-        }
+    /** Sample the full feed in the first 72, then keep every remaining route. */
+    fun opening(ranked: List<CoreApi.Candidate>, offset: Int): List<CoreApi.Candidate> {
+        if (ranked.size <= 72) return ranked
+        val head = ranked.take(24)
+        val tail = ranked.drop(head.size)
+        return head + List(48) { i -> tail[(offset + i * tail.size / 48) % tail.size] }
+    }
+}
+
+/** One pass per network. Only a completed probe consumes a queue entry.
+ * The queue survives a controller restart and reconciles by stable profile ID.
+ */
+internal class SearchQueue {
+    private val pending = linkedMapOf<String, CoreApi.Candidate>()
+    private val done = mutableSetOf<String>()
+    val checked: Set<String> get() = done
+    val total: Int get() = done.size + pending.size
+    val hasPending: Boolean get() = pending.isNotEmpty()
+
+    fun sync(ranked: List<CoreApi.Candidate>, offset: Int) {
+        val available = ranked.filterNot { it.id in done }
+        val added = available.filterNot { it.id in pending }
+        val first = if (pending.isEmpty()) SearchOrder.opening(available, offset) else added.take(24)
+        val updated = available.associateBy { it.id }
+        val retained = pending.keys.mapNotNull(updated::get)
+        pending.clear()
+        for (node in first) pending[node.id] = node
+        for (node in retained) pending[node.id] = node
+        for (node in added) pending[node.id] = node
+    }
+
+    fun next(limit: Int, cooling: (String) -> Boolean): List<CoreApi.Candidate> =
+        pending.values.asSequence().filterNot { cooling(it.id) }.take(limit).toList()
+
+    fun complete(id: String) {
+        pending.remove(id)
+        done += id
     }
 }

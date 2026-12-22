@@ -32,17 +32,56 @@ class PhoneSelectionTest {
         assertTrue(SearchOrder.rank(emptyList(), preferred, true, 0).isEmpty())
     }
 
-    @Test fun expandWithoutRepeatingOrRestarting() {
-        val nodes = (1..2565).map { CoreApi.Candidate("p$it", "ru_mobile", 0, 0, "Vless") }
-        val fresh = nodes.take(10).map { it.id }.toSet()
-        val plan = linkedSetOf<String>()
-        SearchOrder.extend(plan, fresh, nodes, 72, 24, 5)
-        val first = plan.toList()
-        assertEquals(72, first.size)
-        SearchOrder.extend(plan, fresh, nodes.filterNot { it.id in plan }, 144, 84, 5)
-        assertEquals(144, plan.size)
-        assertEquals(first, plan.take(72))
-        assertTrue(plan.intersect(fresh).isEmpty())
-        assertTrue(nodes.takeLast(100).any { it.id in plan })
+    private fun nodes(count: Int) = (1..count).map {
+        CoreApi.Candidate("p$it", "ru_mobile", 0, 0, "Vless")
+    }
+
+    @Test fun reportedCatalogRunsPastBothFormerLimits() {
+        for (size in listOf(0, 1, 72, 144, 145, 168, 169, 4359, 4434)) {
+            val catalog = nodes(size)
+            val queue = SearchQueue()
+            queue.sync(catalog, 65535)
+            val observed = mutableSetOf<String>()
+            while (queue.hasPending) {
+                val batch = queue.next(12) { false }
+                assertTrue(batch.size in 1..12)
+                for (candidate in batch) {
+                    assertTrue(observed.add(candidate.id))
+                    queue.complete(candidate.id)
+                }
+                if (observed.size == 144 || observed.size == 168) {
+                    // A provider reload or core restart must not replay old entries.
+                    queue.sync(catalog.reversed(), 1)
+                    if (observed.size < size) assertTrue(queue.next(12) { false }.isNotEmpty())
+                }
+                assertEquals(size, queue.total)
+            }
+            assertEquals(size, observed.size)
+            assertEquals(observed, queue.checked)
+            queue.sync(catalog, 8)
+            assertFalse(queue.hasPending)
+        }
+    }
+
+    @Test fun refreshWhileSearchingAndCooldownExpiry() {
+        val catalog = nodes(200)
+        val queue = SearchQueue()
+        queue.sync(catalog.take(180), 3)
+        val first = queue.next(12) { false }
+        first.forEach { queue.complete(it.id) }
+        val removed = queue.next(1) { false }.single()
+        val changed = catalog.filterNot { it.id == removed.id }
+        queue.sync(changed + changed, 99)
+        assertEquals(199, queue.total)
+        val fresh = queue.next(12) { false }
+        assertTrue(fresh.all { it in catalog.takeLast(20) })
+        assertTrue(queue.next(12) { true }.isEmpty())
+        assertTrue(queue.hasPending)
+        val deferred = fresh.first()
+        queue.next(200) { it == deferred.id }.forEach { queue.complete(it.id) }
+        assertEquals(listOf(deferred), queue.next(12) { false })
+        queue.complete(deferred.id)
+        assertFalse(queue.hasPending)
+        assertFalse(removed.id in queue.checked)
     }
 }

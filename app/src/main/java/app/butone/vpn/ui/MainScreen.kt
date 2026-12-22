@@ -303,12 +303,12 @@ private fun Info(phase: Phase, status: VpnStatus) {
                     "Ожидаем сеть" else stageTitle(progress.stage))
                 Sub(progress.detail, maxWidth = true)
                 if (progress.candidateTotal > 0) {
-                    Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal} · в каталоге ${progress.total}", maxWidth = true)
+                    Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal}", maxWidth = true)
                 }
                 if (!progress.stage.isBackground) {
                     ConnectionServiceGrid(progress.services)
-                    SearchTimer(progress.startedAt)
                 }
+                if (progress.stage != ConnectionStage.WAITING_FOR_SERVERS) SearchTimer(progress.startedAt)
             }
             Phase.Error -> {
                 Title("Не удалось подключиться")
