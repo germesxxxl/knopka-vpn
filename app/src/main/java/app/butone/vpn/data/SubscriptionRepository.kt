@@ -49,6 +49,7 @@ class SubscriptionRepository(private val context: Context) {
     private var sources = SourceCatalog.load(catalogFile)
 
     fun providerFile(source: Source) = File(providerDir, "${source.id}.yaml")
+    private fun stagedFile(source: Source) = File(providerDir, "${source.id}.next")
     private fun stampFile(source: Source) = File(providerDir, "${source.id}.updated")
 
     /** Prepares provider and rule files without touching the network. Returns usable sources. */
@@ -64,7 +65,7 @@ class SubscriptionRepository(private val context: Context) {
         val now = System.currentTimeMillis()
         return sources.filter { source ->
             val stamp = stampFile(source)
-            !stamp.exists() || now - stamp.lastModified() > maxAgeMs
+            now - maxOf(stamp.lastModified(), stagedFile(source).lastModified()) > maxAgeMs
         }
     }
 
@@ -105,6 +106,31 @@ class SubscriptionRepository(private val context: Context) {
             }
         }
         return null
+    }
+
+    /** File providers are watched by the core. Keep a live route's next
+     * snapshot completely separate until the next offline startup. */
+    fun stage(update: PendingUpdate) {
+        moveReplacing(update.candidate, stagedFile(update.source))
+    }
+
+    private fun applyStaged(source: Source) {
+        val staged = stagedFile(source)
+        if (!staged.isFile) return
+        val latest = maxOf(bundleTimestamp, stampFile(source).lastModified(), providerFile(source).lastModified())
+        if (staged.lastModified() <= latest || staged.length() !in 1L..MAX_DOWNLOAD_BYTES.toLong()) {
+            staged.delete()
+            return
+        }
+        runCatching {
+            val checked = prepareProvider(source, staged.readBytes()) ?: return@runCatching
+            writeProviderAtomically(providerFile(source), checked)
+            validated.edit().putString(source.id, digest(checked)).apply()
+            // Keep the original fetch time so an old staged file is refreshed.
+            markFresh(source)
+            stampFile(source).setLastModified(staged.lastModified())
+            staged.delete()
+        }.onFailure { Log.w(TAG, "Staged provider unavailable: ${source.id}", it) }
     }
 
     /** Replaces the active file while keeping a rollback copy. */
@@ -209,6 +235,7 @@ class SubscriptionRepository(private val context: Context) {
 
     /** Revalidates the cache and prefers a newer compatible bundled snapshot. */
     private fun prepareCache(source: Source, file: File): Boolean = runCatching {
+        applyStaged(source)
         val stamp = stampFile(source)
         val cachedAt = stamp.lastModified().takeIf { it > 0L } ?: file.lastModified()
         val cached = file.takeIf { it.isFile && it.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() }

@@ -976,7 +976,6 @@ class ButoneVpnService : VpnService() {
             // live reload and rollback, including catalogRevision updates.
             coroutineScope {
                 val downloads = Semaphore(3)
-                val installation = Mutex()
                 for (source in repo.staleSources(maxAge)) launch {
                     downloads.withPermit {
                         currentCoroutineContext().ensureActive()
@@ -990,9 +989,15 @@ class ButoneVpnService : VpnService() {
                         } ?: return@withPermit
 
                         currentCoroutineContext().ensureActive()
-                        installation.withLock {
+                        providerMutationLock.withLock {
                             val installed = try {
                                 if (repo.discardIfUnchanged(update)) return@withPermit
+                                if (source.id == protectedProvider) {
+                                    repo.stage(update)
+                                    journal.record("source_update", "Список сохранён до следующего запуска",
+                                        mapOf("provider" to source.id, "apply" to "next_start"))
+                                    return@withPermit
+                                }
                                 repo.install(update)
                             } catch (e: Exception) {
                                 repo.discard(update)
@@ -1000,29 +1005,22 @@ class ButoneVpnService : VpnService() {
                                 return@withPermit
                             }
 
-                            var reloaded = false
+                            val reloaded = source.id in activeProviders
                             try {
-                                providerMutationLock.withLock {
-                                    // A provider reload can silently change AUTO even with
-                                    // a healthy tunnel. Stage that one feed for the next start.
-                                    if (source.id in activeProviders && source.id != protectedProvider) {
-                                        reloaded = true
-                                        api.reloadProvider(source.id)
-                                    }
-                                    currentCoroutineContext().ensureActive()
-                                    repo.commit(installed)
-                                    if (reloaded) catalogRevision++
-                                }
+                                if (reloaded) api.reloadProvider(source.id)
+                                currentCoroutineContext().ensureActive()
+                                repo.commit(installed)
+                                if (reloaded) catalogRevision++
                                 Log.i(TAG, "updated provider ${source.id}")
                                 journal.record("source_update", "Список серверов обновлён",
                                     mapOf("provider" to source.id, "apply" to if (reloaded) "live" else "next_start"))
                             } catch (e: CancellationException) {
                                 repo.rollback(installed)
-                                if (reloaded) runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
+                                if (reloaded) runCatching { api.reloadProvider(source.id) }
                                 throw e
                             } catch (e: Exception) {
                                 repo.rollback(installed)
-                                if (reloaded) runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
+                                if (reloaded) runCatching { api.reloadProvider(source.id) }
                                 Log.w(TAG, "reload ${source.id}: $e")
                                 journal.record("source_update_error", "Не удалось применить список серверов", mapOf("provider" to source.id, "error" to e.toString()))
                             }
