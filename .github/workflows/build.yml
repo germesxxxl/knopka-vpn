@@ -10,11 +10,16 @@ on:
         description: Build only the Android phone APKs
         type: boolean
         default: false
+      phone_reserve_run:
+        description: Optional previous signed phone run to supplement shorter feeds (24h maximum)
+        type: string
+        required: false
   # Rebuild weekly so the bundled server snapshot stays fresh.
   schedule:
     - cron: "0 3 * * 1"
 
 permissions:
+  actions: read
   contents: write
 
 env:
@@ -89,6 +94,25 @@ jobs:
 
       - name: Bundle rule sets and server snapshot
         run: bash scripts/fetch-assets.sh
+
+      - name: Check optional signed phone reserve
+        if: inputs.phone_only && inputs.phone_reserve_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN: ${{ inputs.phone_reserve_run }}
+        run: |
+          [[ "$PRIOR_RUN" =~ ^[0-9]+$ ]]
+          gh run download "$PRIOR_RUN" --name butone-apk --dir "$RUNNER_TEMP/previous"
+          apk="$RUNNER_TEMP/previous/butone-phone-arm64.apk"
+          signer="$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          "$signer" verify --print-certs "$apk" > "$RUNNER_TEMP/verified-certs"
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 68a1c18714227fb57a06a58aaf2c8421ec2445cde3843c0e037aa3098864f04a' "$RUNNER_TEMP/verified-certs"
+          mkdir -p "$RUNNER_TEMP/phone-reserve"
+          unzip -q -j "$apk" 'assets/validated-subs/*.yaml' 'assets/subs/snapshot-epoch.txt' -d "$RUNNER_TEMP/phone-reserve"
+          if unzip -Z1 "$apk" | grep -Fx 'assets/validated-subs/reserve-epoch.txt'; then
+            unzip -p "$apk" 'assets/validated-subs/reserve-epoch.txt' > "$RUNNER_TEMP/phone-reserve/snapshot-epoch.txt"
+          fi
+          echo "PHONE_RESERVE=$RUNNER_TEMP/phone-reserve" >> "$GITHUB_ENV"
 
       - name: Validate bundled phone profiles before install
         working-directory: core

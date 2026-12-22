@@ -39,6 +39,13 @@ class SubscriptionRepository(private val context: Context) {
             }
         }.getOrDefault(0L)
     }
+    private val reserveTimestamp by lazy {
+        runCatching {
+            context.assets.open("validated-subs/reserve-epoch.txt").bufferedReader().use {
+                Math.multiplyExact(it.readText().trim().toLong(), 1_000L)
+            }
+        }.getOrDefault(bundleTimestamp)
+    }
     // Cache only the digest of data that passed this version of the native filter.
     private val validated = context.getSharedPreferences("validated_provider_v1", Context.MODE_PRIVATE)
 
@@ -218,7 +225,7 @@ class SubscriptionRepository(private val context: Context) {
             reserve.lastModified() >= bundleTimestamp && now - reserve.lastModified() in 0..RESERVE_AGE_MS &&
                 reserve.isFile && reserve.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() ->
                 runCatching { reserve.readBytes() }.getOrNull()
-            now - bundleTimestamp in 0..RESERVE_AGE_MS -> bundledSnapshot(source)
+            now - reserveTimestamp in 0..RESERVE_AGE_MS -> bundledSnapshot(source)
             else -> null
         }
         val fresh = incoming.toString(Charsets.UTF_8)
