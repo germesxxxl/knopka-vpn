@@ -162,14 +162,15 @@ class SubscriptionRepository(private val context: Context) {
         val reserve = source.id == "fox_reserve"
         val limit = when {
             BuildConfig.IS_TV && reserve -> 64L
+            source.id == "free_nodes" -> 1_200L
             !BuildConfig.IS_TV && source.id == "global_reserve" -> 3_000L
             else -> 2_000L
         }
         return runCatching {
-            Core.filterProvider(
-                String(body, Charsets.UTF_8), limit,
-                reserve || !BuildConfig.IS_TV,
-            ).toByteArray(Charsets.UTF_8)
+            val text = String(body, Charsets.UTF_8)
+            val filtered = if (BuildConfig.IS_TV) Core.filterProvider(text, limit, reserve)
+                else Core.filterPhoneProvider(text, limit, source.id == "free_nodes")
+            filtered.toByteArray(Charsets.UTF_8)
         }.getOrNull()
     }
 

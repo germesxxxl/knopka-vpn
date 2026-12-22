@@ -127,7 +127,20 @@ func TestOversubscribedProvider(t *testing.T) {
 	if got, err := FilterProvider(large, 2, true); err != nil || strings.Count(got, " [#") != 1 {
 		t.Fatalf("oversubscribed feed should filter and deduplicate: %v", err)
 	}
-	if _, err := FilterProvider("proxies:\n"+strings.Repeat(row, 5001), 2, true); err == nil {
+	if _, err := FilterProvider("proxies:\n"+strings.Repeat(row, 8001), 2, true); err == nil {
 		t.Fatal("unbounded input")
+	}
+}
+
+func TestPhoneProviderSkipsInvalidEntries(t *testing.T) {
+	const input = `proxies:
+- {name: bad, type: ss, server: example.org, port: 443, cipher: 2022-blake3-aes-128-gcm, password: bad}
+- {name: local, type: trojan, server: 127.0.0.1, port: 443, password: one}
+- {name: valid, type: trojan, server: example.org, port: 443, password: one}
+- {name: samehost, type: trojan, server: example.org, port: 443, password: two}
+`
+	got, err := FilterPhoneProvider(input, 100, true)
+	if err != nil || strings.Count(got, " [#") != 1 || !strings.Contains(got, "valid [#") {
+		t.Fatalf("unexpected phone filter result: %v %s", err, got)
 	}
 }

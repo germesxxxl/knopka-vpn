@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
+	"sort"
 	"strings"
 
+	"github.com/metacubex/mihomo/adapter"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -22,6 +25,16 @@ func FilterEncryptedProvider(data string) (string, error) {
 // FilterProvider assigns stable identities and keeps only the requested number
 // of distinct profiles. TV can retain its existing protocol compatibility.
 func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) {
+	return filterProvider(data, limit, encryptedOnly, false, false)
+}
+
+// FilterPhoneProvider drops individual entries rejected by Mihomo so that
+// one bad configuration cannot invalidate the entire snapshot.
+func FilterPhoneProvider(data string, limit int, diverse bool) (string, error) {
+	return filterProvider(data, limit, true, true, diverse)
+}
+
+func filterProvider(data string, limit int, encryptedOnly, validate, diverse bool) (string, error) {
 	const maxProviderBytes = 2 * 1024 * 1024
 	if len(data) == 0 || len(data) > maxProviderBytes {
 		return "", errors.New("provider size is outside 1..2097152 bytes")
@@ -32,9 +45,17 @@ func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) 
 	if err := yaml.Unmarshal([]byte(data), &document); err != nil {
 		return "", errors.New("invalid provider YAML")
 	}
-	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 5000 {
-		return "", errors.New("provider must contain 1..5000 proxies")
+	if limit < 1 || len(document.Proxies) == 0 || len(document.Proxies) > 8000 {
+		return "", errors.New("provider must contain 1..8000 proxies")
 	}
+	if diverse {
+		// The long backup feed groups some transports at the very end.
+		sort.SliceStable(document.Proxies, func(i, j int) bool {
+			return stringField(document.Proxies[i], "type") == "hysteria2" &&
+				stringField(document.Proxies[j], "type") != "hysteria2"
+		})
+	}
+	hosts := make(map[string]bool)
 	accepted := document.Proxies[:0]
 	seen := make(map[string]bool)
 	for _, item := range document.Proxies {
@@ -71,6 +92,26 @@ func FilterProvider(data string, limit int, encryptedOnly bool) (string, error) 
 		}
 		seen[id] = true
 		proxy["name"] = name + " [#" + id + "]"
+		host := strings.ToLower(strings.TrimSuffix(stringField(proxy, "server"), "."))
+		group := stringField(proxy, "type") + "|" + host
+		if diverse && hosts[group] {
+			continue
+		}
+		if validate {
+			if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+				continue
+			}
+			if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil &&
+				(!ip.Unmap().IsGlobalUnicast() || ip.Unmap().IsPrivate()) {
+				continue
+			}
+			parsed, err := adapter.ParseProxy(proxy)
+			if err != nil {
+				continue
+			}
+			_ = parsed.Close()
+		}
+		hosts[group] = true
 		accepted = append(accepted, proxy)
 		if len(accepted) == limit {
 			break
