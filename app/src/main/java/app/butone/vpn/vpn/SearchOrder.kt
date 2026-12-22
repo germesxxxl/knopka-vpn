@@ -13,7 +13,7 @@ internal object SearchOrder {
         val ordered = linkedMapOf<String, CoreApi.Candidate>()
         fun add(node: CoreApi.Candidate) { ordered.putIfAbsent(node.id, node) }
         val recent = preferred.mapNotNull(byId::get)
-        recent.take(3).forEach(::add)
+        recent.forEach(::add)
         val groups = valid.filterNot { it.id in preferred }
             .sortedBy { it.pool }
             .groupBy { it.provider to it.protocol }
@@ -24,11 +24,10 @@ internal object SearchOrder {
                 ArrayDeque(nodes.drop(start) + nodes.take(start))
             }
         if (cellular) {
-            groups.filterKeys { it.second == "Hysteria2" }.values.take(5).forEach { add(it.first()) }
-            groups.values.filter { it.first().pool == 1 }.take(2).forEach { add(it.first()) }
+            groups.filterKeys { it.second == "Hysteria2" }.values.forEach { add(it.first()) }
+            groups.values.filter { it.first().pool == 1 }.forEach { add(it.first()) }
         }
         groups.values.map { it.first() }.distinctBy { it.protocol }.forEach(::add)
-        recent.forEach(::add)
         val queues = ArrayDeque(groups.values)
         while (queues.isNotEmpty()) {
             val queue = queues.removeFirst()
@@ -37,14 +36,15 @@ internal object SearchOrder {
         }
         return ordered.values.toList()
     }
+}
 
-    /** Sample the full feed in the first 72, then keep every remaining route. */
-    fun opening(ranked: List<CoreApi.Candidate>, offset: Int): List<CoreApi.Candidate> {
-        if (ranked.size <= 72) return ranked
-        val head = ranked.take(24)
-        val tail = ranked.drop(head.size)
-        return head + List(48) { i -> tail[(offset + i * tail.size / 48) % tail.size] }
-    }
+/** A split verdict needs a third independent destination. Two matching
+ * answers already decide the outcome without spending another request. */
+internal inline fun quorumLatency(a: Int?, b: Int?, third: () -> Int?): Int? {
+    if (a == null && b == null) return null
+    val first = a ?: checkNotNull(b)
+    val second = if (a != null && b != null) b else third() ?: return null
+    return (first + second) / 2
 }
 
 /** One pass per network. Only a completed probe consumes a queue entry.
@@ -57,20 +57,20 @@ internal class SearchQueue {
     val total: Int get() = done.size + pending.size
     val hasPending: Boolean get() = pending.isNotEmpty()
 
-    fun sync(ranked: List<CoreApi.Candidate>, offset: Int) {
+    fun sync(ranked: List<CoreApi.Candidate>) {
         val available = ranked.filterNot { it.id in done }
         val added = available.filterNot { it.id in pending }
-        val first = if (pending.isEmpty()) SearchOrder.opening(available, offset) else added.take(24)
         val updated = available.associateBy { it.id }
         val retained = pending.keys.mapNotNull(updated::get)
         pending.clear()
-        for (node in first) pending[node.id] = node
-        for (node in retained) pending[node.id] = node
         for (node in added) pending[node.id] = node
+        for (node in retained) pending[node.id] = node
     }
 
-    fun next(limit: Int, cooling: (String) -> Boolean): List<CoreApi.Candidate> =
-        pending.values.asSequence().filterNot { cooling(it.id) }.take(limit).toList()
+    fun next(limit: Int, inFlight: (String) -> Boolean): List<CoreApi.Candidate> =
+        pending.values.asSequence().filterNot { inFlight(it.id) }.take(limit).toList()
+
+    fun isCurrent(candidate: CoreApi.Candidate): Boolean = pending[candidate.id] == candidate
 
     fun complete(id: String) {
         pending.remove(id)

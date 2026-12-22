@@ -4,7 +4,7 @@ import core.Core
 import kotlinx.coroutines.async
 import org.json.JSONObject
 import java.io.IOException
-import java.net.ConnectException
+import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -46,6 +46,7 @@ class CoreApi(private val secret: String) {
     )
 
     fun currentNode(): String? {
+        Core.selectedRoute(ConfigBuilder.AUTO_GROUP).takeIf { it.isNotBlank() }?.let { return it }
         val group = JSONObject(get("/proxies/${enc(ConfigBuilder.AUTO_GROUP)}"))
         return group.optString("now").ifEmpty { null }
     }
@@ -53,15 +54,13 @@ class CoreApi(private val secret: String) {
     /** All unique candidates, including ones not yet tested on this connection. */
     fun candidates(providerNames: Set<String>): List<Candidate> {
         val result = linkedMapOf<String, Candidate>()
-        val providers = JSONObject(get("/providers/proxies")).getJSONObject("providers")
-        for (key in providers.keys()) {
-            if (key !in providerNames) continue
-            val proxies = providers.getJSONObject(key).optJSONArray("proxies") ?: continue
+        for (key in providerNames) {
+            val proxies = JSONArray(Core.phoneRoutes(key))
             for (i in 0 until proxies.length()) {
-                val proxy = proxies.getJSONObject(i)
-                val name = proxy.optString("name")
+                val row = proxies.getJSONArray(i)
+                val name = row.getString(0)
                 if (name.isBlank()) continue
-                val candidate = Candidate(name, key, lastDelay(proxy) ?: 0, pool(key, name), proxy.optString("type"))
+                val candidate = Candidate(name, key, 0, pool(key, name), row.getString(1))
                 val previous = result[candidate.id]
                 if (previous == null || sourcePriority(candidate.provider) < sourcePriority(previous.provider)) {
                     result[candidate.id] = candidate
@@ -84,18 +83,15 @@ class CoreApi(private val secret: String) {
      * A single captive-portal URL can fail while the tunnel is healthy. Require
      * independent destinations before treating the selected path as alive.
      */
-    suspend fun probeSelectedQuorum(candidate: Candidate): Boolean = kotlinx.coroutines.coroutineScope {
-        PROBE_TARGETS.indices.map { index ->
-            async { probeCandidate(candidate, index, 2500) != null }
-        }.count { it.await() } >= 2
-    }
-
-    /** Tests a provider-owned node without changing the user's AUTO selector. */
-    fun probeCandidate(candidate: Candidate, destination: Int, timeoutMs: Int = 2200): Int? {
-        val (url, status) = PROBE_TARGETS[destination % PROBE_TARGETS.size]
-        val path = "/providers/proxies/${enc(candidate.provider)}/${enc(candidate.name)}"
-        return measuredDelay(path, "healthcheck", url, status, timeoutMs, reportControllerFailure = true)
-    }
+    suspend fun verifiedLatency(candidate: Candidate, first: Int = 0): Int? =
+        kotlinx.coroutines.coroutineScope {
+            fun check(index: Int): Int? = Core.checkRoute(
+                candidate.provider, candidate.name, index % 3, 5_000
+            ).takeIf { it > 0 }?.toInt()
+            val one = async { check(first) }
+            val two = async { check(first + 1) }
+            quorumLatency(one.await(), two.await()) { check(first + 2) }
+        }
 
     fun diagnoseCandidate(candidate: Candidate, destination: Int): CandidateDiagnosis {
         val data = JSONObject(Core.diagnoseCandidate(candidate.provider, candidate.name, destination))
@@ -106,27 +102,6 @@ class CoreApi(private val secret: String) {
             data.optInt("delay_ms").takeIf { https == "ok" && it > 0 },
         )
     }
-
-    private fun measuredDelay(
-        path: String,
-        action: String,
-        url: String,
-        status: Int,
-        timeoutMs: Int,
-        reportControllerFailure: Boolean = false,
-    ): Int? =
-        runCatching {
-            val delay = JSONObject(get("$path/$action?url=${enc(url)}&timeout=$timeoutMs&expected=$status", timeoutMs + 750))
-                .getInt("delay")
-            // Mihomo can return a delay on a status mismatch. Its per-URL
-            // state confirms the response matched the destination's expected status.
-            val verified = JSONObject(get(path, 1000)).optJSONObject("extra")
-                ?.optJSONObject(url)?.optBoolean("alive") == true
-            delay.takeIf { verified && it > 0 }
-        }.getOrElse { error ->
-            if (reportControllerFailure && error is ConnectException) throw error
-            null
-        }
 
     /** Raw /connections: totals plus every live connection with its inbound type and chain. */
     fun connections(): JSONObject = JSONObject(get("/connections"))
@@ -202,12 +177,6 @@ class CoreApi(private val secret: String) {
     /** Makes a file provider re-read its file. */
     fun reloadProvider(name: String) {
         request("PUT", "/providers/proxies/${enc(name)}", timeoutMs = 15_000)
-    }
-
-    private fun lastDelay(proxy: JSONObject): Int? {
-        val history = proxy.optJSONArray("history") ?: return null
-        if (history.length() == 0) return null
-        return history.getJSONObject(history.length() - 1).optInt("delay", 0)
     }
 
     private fun get(path: String, timeoutMs: Int = 5000) = request("GET", path, timeoutMs = timeoutMs)
@@ -297,11 +266,6 @@ class CoreApi(private val secret: String) {
             return VerifiedServer(candidate.id, region, city, displayCode, candidate.delayMs)
         }
 
-        private val PROBE_TARGETS = listOf(
-            "https://www.gstatic.com/generate_204" to 204,
-            "https://cp.cloudflare.com/generate_204" to 204,
-            "https://www.apple.com/library/test/success.html" to 200,
-        )
         private val DNS_HOSTS = setOf(
             "dns.google",
             "cloudflare-dns.com",

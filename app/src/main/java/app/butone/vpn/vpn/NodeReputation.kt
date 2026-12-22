@@ -2,7 +2,7 @@ package app.butone.vpn.vpn
 
 import android.content.Context
 
-/** Per-network circuit breaker: repeatedly bad nodes are temporarily skipped. */
+/** Recent failures lower search priority on this network without excluding a route. */
 class NodeReputation(context: Context, private val network: String) {
     private val prefs = context.getSharedPreferences("node_reputation_v2", Context.MODE_PRIVATE)
     private val transport = network.substringBefore('_')
@@ -26,6 +26,7 @@ class NodeReputation(context: Context, private val network: String) {
 
     fun recordSuccess(node: String) {
         val key = key(node)
+        if (!prefs.contains("${key}_failures")) return
         prefs.edit()
             .remove("${key}_failures")
             .remove("${key}_until")

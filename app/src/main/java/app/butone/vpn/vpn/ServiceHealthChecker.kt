@@ -63,7 +63,7 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
                 connection.instanceFollowRedirects = false
                 connection.setRequestProperty("User-Agent", USER_AGENT)
                 connection.setRequestProperty("Accept-Encoding", "identity")
-                connection.setRequestProperty("Range", "bytes=0-65535")
+                connection.useCaches = false
                 try {
                     status = connection.responseCode
                     val input = if (status < 400) connection.inputStream else connection.errorStream
@@ -80,11 +80,8 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
                 }
             }.onFailure { error = it.javaClass.simpleName }
         }
-        val statusOk = if (exactStatus != null) status == exactStatus else status in 200..499
-        // A redirect or a 4xx response still proves that the real service was
-        // reached through this node. Some lightweight endpoints intentionally
-        // return an empty 302/403 response, which used to cause false failovers.
-        val bodyOk = exactStatus == 204 || status in 300..499 || bytes > 0
+        val statusOk = if (exactStatus != null) status == exactStatus else status in 200..299
+        val bodyOk = exactStatus == 204 || bytes > 0
         return Result(service, error.isEmpty() && statusOk && bodyOk, elapsed, error.ifEmpty { "HTTP $status" }, bytes)
     }
 
@@ -98,7 +95,7 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
 
     companion object {
         private const val TIMEOUT_MS = 5_000
-        private const val TELEGRAM_TIMEOUT_MS = 2_500
+        private const val TELEGRAM_TIMEOUT_MS = 5_000
         private const val MAX_READ = 64 * 1024
         private const val USER_AGENT = "Mozilla/5.0 (Android) butone-connectivity/1"
     }
