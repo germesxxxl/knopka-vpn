@@ -55,6 +55,7 @@ class ButoneVpnService : VpnService() {
     private val lock = Mutex()
     /** Provider reloads and node selection must never race each other. */
     private val providerMutationLock = Mutex()
+    @Volatile private var protectedProvider: String? = null
     private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var sessionActive = false
     @Volatile private var catalogRevision = 0L
@@ -178,6 +179,7 @@ class ButoneVpnService : VpnService() {
 
     private fun launchCoreLocked(repo: SubscriptionRepository, sources: List<Source>, search: ServerSearch? = null) {
         val secret = UUID.randomUUID().toString()
+        protectedProvider = null
         Core.startProbe(repo.homeDir.absolutePath, ConfigBuilder.build(sources, secret))
         VpnState.apiSecret = secret
         tunnelAttached = false
@@ -321,7 +323,10 @@ class ButoneVpnService : VpnService() {
                 telegramCheck: ServiceHealthChecker.Result,
             ): Boolean {
                 try {
-                    providerMutationLock.withLock { api.selectNode(candidate.name) }
+                    providerMutationLock.withLock {
+                        api.selectNode(candidate.name)
+                        protectedProvider = candidate.provider
+                    }
                 } catch (e: java.io.IOException) {
                     if (e is java.net.ConnectException) throw e
                     journal.record("node_select_error", "Сервер изменился во время проверки")
@@ -429,6 +434,7 @@ class ButoneVpnService : VpnService() {
                         search = ServerSearch(network)
                         beginSearchNow()
                         selected = null
+                        protectedProvider = null
                         manual = false
                         message = null
                         watchdog.reset()
@@ -536,6 +542,7 @@ class ButoneVpnService : VpnService() {
                             if (manual) message = "Ручной сервер недоступен. Включён автовыбор."
                             manual = false
                             selected = null
+                            protectedProvider = null
                             scan?.cancel()
                             scan = null
                             standbyAttempted.clear()
@@ -993,22 +1000,29 @@ class ButoneVpnService : VpnService() {
                                 return@withPermit
                             }
 
+                            var reloaded = false
                             try {
-                                if (source.id in activeProviders) {
-                                    providerMutationLock.withLock { api.reloadProvider(source.id) }
+                                providerMutationLock.withLock {
+                                    // A provider reload can silently change AUTO even with
+                                    // a healthy tunnel. Stage that one feed for the next start.
+                                    if (source.id in activeProviders && source.id != protectedProvider) {
+                                        reloaded = true
+                                        api.reloadProvider(source.id)
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    repo.commit(installed)
+                                    if (reloaded) catalogRevision++
                                 }
-                                currentCoroutineContext().ensureActive()
-                                repo.commit(installed)
-                                if (source.id in activeProviders) catalogRevision++
                                 Log.i(TAG, "updated provider ${source.id}")
-                                journal.record("source_update", "Список серверов обновлён", mapOf("provider" to source.id))
+                                journal.record("source_update", "Список серверов обновлён",
+                                    mapOf("provider" to source.id, "apply" to if (reloaded) "live" else "next_start"))
                             } catch (e: CancellationException) {
                                 repo.rollback(installed)
-                                runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
+                                if (reloaded) runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
                                 throw e
                             } catch (e: Exception) {
                                 repo.rollback(installed)
-                                runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
+                                if (reloaded) runCatching { providerMutationLock.withLock { api.reloadProvider(source.id) } }
                                 Log.w(TAG, "reload ${source.id}: $e")
                                 journal.record("source_update_error", "Не удалось применить список серверов", mapOf("provider" to source.id, "error" to e.toString()))
                             }

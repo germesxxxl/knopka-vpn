@@ -98,7 +98,7 @@ class SubscriptionRepository(private val context: Context) {
                 val prepared = prepareProvider(source, body) ?: continue
 
                 val candidate = File(providerDir, "${source.id}.download")
-                candidate.writeBytes(prepared)
+                candidate.writeBytes(withRecentReserve(source, prepared))
                 return PendingUpdate(source, candidate)
             } catch (e: Exception) {
                 Log.w(TAG, "download ${source.id} from $url failed: $e")
@@ -178,6 +178,35 @@ class SubscriptionRepository(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun bundledSnapshot(source: Source): ByteArray? = if (BuildConfig.IS_TV) null else runCatching {
+        context.assets.open("validated-subs/${source.id}.yaml").use(::readProvider).takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    // Keep at most one independent, validated snapshot per feed. Never store a
+    // union as the reserve or extend its age when a mirror returns a short list.
+    private fun withRecentReserve(source: Source, incoming: ByteArray, downloaded: Boolean = true): ByteArray {
+        if (BuildConfig.IS_TV) return incoming
+        val now = System.currentTimeMillis()
+        val reserve = File(providerDir, "${source.id}.reserve")
+        val previous = when {
+            reserve.lastModified() >= bundleTimestamp && now - reserve.lastModified() in 0..RESERVE_AGE_MS &&
+                reserve.isFile && reserve.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() ->
+                runCatching { reserve.readBytes() }.getOrNull()
+            now - bundleTimestamp in 0..RESERVE_AGE_MS -> bundledSnapshot(source)
+            else -> null
+        }
+        val fresh = incoming.toString(Charsets.UTF_8)
+        val old = previous?.toString(Charsets.UTF_8)
+        if (old == null || ProviderReserve.count(fresh) >= ProviderReserve.count(old)) {
+            if (downloaded) runCatching { writeProviderAtomically(reserve, incoming) }
+            return incoming
+        }
+        val combined = ProviderReserve.combine(fresh, old) ?: return incoming
+        // Both inputs are canonical lists. Parse, deduplicate and enforce all
+        // native checks again before accepting the merged file.
+        return prepareProvider(source, combined.toByteArray(Charsets.UTF_8)) ?: incoming
+    }
+
     /** Revalidates the cache and prefers a newer compatible bundled snapshot. */
     private fun prepareCache(source: Source, file: File): Boolean = runCatching {
         val stamp = stampFile(source)
@@ -191,10 +220,7 @@ class SubscriptionRepository(private val context: Context) {
         if (bundleTimestamp > cachedAt || approvedCache == null) {
             // Only immutable assets in the signed APK are prevalidated. Never
             // bypass the filter for network downloads or unrecognized caches.
-            val bundled = if (BuildConfig.IS_TV) null else runCatching {
-                context.assets.open("validated-subs/${source.id}.yaml").use(::readProvider)
-                    .takeIf { it.isNotEmpty() }
-            }.getOrNull()
+            val bundled = bundledSnapshot(source)
             val approvedAsset = bundled ?: runCatching {
                 val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
                 prepareProvider(source, asset)
@@ -207,7 +233,7 @@ class SubscriptionRepository(private val context: Context) {
                 return@runCatching true
             }
         }
-        val checked = approvedCache ?: return@runCatching false
+        val checked = withRecentReserve(source, approvedCache ?: return@runCatching false, downloaded = false)
         if (!checked.contentEquals(cached)) {
             writeProviderAtomically(file, checked)
             if (cachedAt > 0L) file.setLastModified(cachedAt)
@@ -254,6 +280,7 @@ class SubscriptionRepository(private val context: Context) {
     companion object {
         private const val TAG = "Subscriptions"
         private val MAX_DOWNLOAD_BYTES = (if (BuildConfig.IS_TV) 2 else 8) * 1024 * 1024
+        private const val RESERVE_AGE_MS = 24 * 60 * 60 * 1000L
         const val MAX_AGE_MS = 3 * 60 * 60 * 1000L
         val RULE_FILES = listOf("category-ru.mrs", "geoip-ru.mrs")
     }
