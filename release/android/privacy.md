@@ -1,6 +1,6 @@
 # Политика конфиденциальности butone / butone Privacy Policy
 
-**Android · app.butone.vpn · 25 ноября 2026 г. / November 25, 2026**
+**Android · app.butone.vpn · 22 декабря 2026 г. / December 22, 2026**
 
 ## Русский
 
@@ -8,7 +8,7 @@ butone — приложение проекта [germesxxxl/knopka-vpn](https://g
 
 **VPN.** При подключении Android передаёт приложению сетевые пакеты для маршрутизации. Для выбранных российских и локальных ресурсов применяются правила прямого доступа. Остальной маршрутизируемый трафик идёт по зашифрованному соединению к публичному VPN-серверу третьей стороны. Оператор узла может видеть IP подключения, назначения, время и объём соединений и незашифрованные данные приложений. Мы не управляем этими операторами и их журналами. Приложение не передаёт данные VPN рекламному SDK.
 
-**Списки серверов и проверки.** Приложение получает публичные списки по HTTPS и отправляет короткие тестовые запросы к заранее заданным сервисам для проверки связи. Сервисы списков и тестовые адреса видят технические данные сетевого запроса, в том числе IP подключения или VPN-узла, через который пришёл запрос.
+**Списки серверов и проверки.** Приложение получает публичные списки по HTTPS и отправляет короткие тестовые запросы к заранее заданным сервисам для проверки связи. Сервисы списков и тестовые адреса видят технические данные сетевого запроса, в том числе IP подключения или VPN-узла, через который пришёл запрос. Для уточнения страны выхода приложение запрашивает диагностическую страницу Cloudflare через выбранный узел. Из ответа используется только код страны. IP-адрес из ответа не сохраняется.
 
 **Отчёт.** На устройстве хранятся события подключения, тип сети, результаты проверок, выбранный узел и диагностические ошибки. Экспортируемый отчёт может включать модель устройства, версию Android и приложения, объёмы трафика и журнал событий. Он не включает журнал посещённых адресов из ядра. Журнал ограничен размером, а старые временные копии отчёта удаляются при очередном экспорте. butone не отправляет отчёт автоматически. Вы можете сохранить его, отправить выбранным вами способом или удалить локальные данные в настройках Android.
 
@@ -22,7 +22,7 @@ butone is developed by the [germesxxxl/knopka-vpn project](https://github.com/ge
 
 **VPN.** When connected, Android supplies network packets to the app for routing. Selected Russian and local destinations follow direct-routing rules. Other routed traffic is encrypted between the device and a third-party public VPN endpoint. Endpoint operators may see your connecting IP, destinations, connection timing and volume, and content sent using unencrypted protocols. The project does not control these operators or their logs. VPN data is not shared with the ad SDK.
 
-**Server lists and checks.** The app fetches public server lists over HTTPS and sends short probes to predefined services. Providers may see standard connection metadata, including the IP address originating the request or the VPN exit IP.
+**Server lists and checks.** The app fetches public server lists over HTTPS and sends short probes to predefined services. Providers may see standard connection metadata, including the IP address originating the request or the VPN exit IP. To check the exit country, the app requests a Cloudflare diagnostic page through the selected node. The app uses only the country code and does not store the IP address from the response.
 
 **Diagnostics.** Connection events, network type, check outcomes, selected server names and diagnostic errors are stored locally. An exported report can include the device model, OS and app versions, traffic totals and the local event log. It omits the core's connection destination logs. The local history has a size limit and old temporary exports are removed during the next export. The app does not transmit reports automatically. You may save or share a report yourself and can erase local data in Android settings.
 

@@ -239,6 +239,7 @@ class ButoneVpnService : VpnService() {
             var countryProbe: Deferred<String>? = null
             val exitCodes = mutableMapOf<String, String>()
             var serviceReport: ServiceHealthChecker.Report? = null
+            var retriedServices = false
             var telegram: ServiceHealthChecker.Result? = null
             var pendingNetwork: String? = null
             var pendingNetworkAt = 0L
@@ -331,6 +332,7 @@ class ButoneVpnService : VpnService() {
                 manual = byUser
                 report?.cancel()
                 serviceReport = null
+                retriedServices = false
                 telegram = telegramCheck
                 report = async { checker.check(telegramCheck) }
                 countryProbe?.cancel()
@@ -479,7 +481,28 @@ class ButoneVpnService : VpnService() {
                             failures > 0 -> QUICK_RETRY_INTERVAL_MS
                             else -> QUICK_PROBE_INTERVAL_MS
                         }
+                        // Feed authors change the label or its list position on refresh.
+                        // Restore the exact same profile only if its full fingerprint matches.
                         val routeChanged = api.currentNode() != current.name
+                        if (routeChanged) {
+                            val renamed = catalog.firstOrNull { it.id == current.id && it.name != current.name }
+                            if (renamed != null && network == networkKey()) {
+                                val restored = providerMutationLock.withLock {
+                                    runCatching {
+                                        api.selectNode(renamed.name)
+                                        api.currentNode() == renamed.name
+                                    }.getOrDefault(false)
+                                }
+                                if (restored) {
+                                    val updated = renamed.copy(delayMs = current.delayMs)
+                                    selected = updated
+                                    verified[current.id]?.let { verified[current.id] = it.copy(candidate = updated) }
+                                    lastProbeAt = 0L
+                                    journal.record("profile_renamed", "Сохранён маршрут после обновления названия")
+                                    continue
+                                }
+                            }
+                        }
                         if (!routeChanged && now - lastProbeAt >= interval) {
                             lastProbeAt = now
                             val reachability = api.probeSelectedQuorum(current)
@@ -780,6 +803,17 @@ class ButoneVpnService : VpnService() {
                             val services = finishedReport.await()
                             if (network == networkKey() && api.currentNode() == candidate.name) {
                                 serviceReport = services
+                                // When all web tests fail, verify the tunnel immediately and
+                                // refresh the badges once. Keep the route until failure is confirmed.
+                                if (services.okCount <= 1 && !retriedServices) {
+                                    retriedServices = true
+                                    lastProbeAt = 0L
+                                    suspected = true
+                                    report = async {
+                                        delay(5_000L)
+                                        checker.check(checker.probeTelegram(candidate, STANDARD_TELEGRAM_MS))
+                                    }
+                                }
                                 journal.record(
                                     "service_probe",
                                     if (services.usable) "Сервер прошёл проверку сервисов" else "Сервер не прошёл проверку сервисов",
