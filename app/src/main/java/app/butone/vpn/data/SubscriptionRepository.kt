@@ -15,6 +15,7 @@ import java.net.URL
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 /**
  * Keeps one cached YAML file per [Source] under `filesDir/mihomo/providers`.
@@ -38,6 +39,13 @@ class SubscriptionRepository(private val context: Context) {
             }
         }.getOrDefault(0L)
     }
+    // Cache only the digest of data that passed this version of the native filter.
+    private val validated = context.getSharedPreferences("validated_provider_v1", Context.MODE_PRIVATE)
+
+    private fun digest(bytes: ByteArray): String =
+        BuildConfig.VERSION_CODE.toString() + ":" +
+            android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes), android.util.Base64.NO_WRAP)
+
     private var sources = SourceCatalog.load(catalogFile)
 
     fun providerFile(source: Source) = File(providerDir, "${source.id}.yaml")
@@ -126,8 +134,10 @@ class SubscriptionRepository(private val context: Context) {
     }
 
     fun commit(update: InstalledUpdate) {
-        update.backup?.delete()
+        val fingerprint = digest(providerFile(update.source).readBytes())
         markFresh(update.source)
+        validated.edit().putString(update.source.id, fingerprint).apply()
+        update.backup?.delete()
     }
 
     private fun markFresh(source: Source) = stampFile(source).writeText(System.currentTimeMillis().toString())
@@ -180,24 +190,29 @@ class SubscriptionRepository(private val context: Context) {
         val cachedAt = stamp.lastModified().takeIf { it > 0L } ?: file.lastModified()
         val cached = file.takeIf { it.isFile && it.length() in 1L..MAX_DOWNLOAD_BYTES.toLong() }
             ?.readBytes()
-        val approvedCache = cached?.let { prepareProvider(source, it) }
-        if (approvedCache == null || bundleTimestamp > cachedAt) {
+        if (cached != null && bundleTimestamp <= cachedAt && validated.getString(source.id, null) == digest(cached)) {
+            return@runCatching true
+        }
+        val approvedCache by lazy { cached?.let { prepareProvider(source, it) } }
+        if (bundleTimestamp > cachedAt || approvedCache == null) {
             val approvedAsset = runCatching {
                 val asset = context.assets.open("subs/${source.id}.yaml").use(::readProvider)
                 prepareProvider(source, asset)
             }.getOrNull()
             if (approvedAsset != null) {
                 writeProviderAtomically(file, approvedAsset)
+                validated.edit().putString(source.id, digest(approvedAsset)).apply()
                 stamp.delete() // Keep missing network refreshes eligible.
                 if (bundleTimestamp > 0L) file.setLastModified(bundleTimestamp)
                 return@runCatching true
             }
         }
-        if (approvedCache == null || cached == null) return@runCatching false
-        if (!approvedCache.contentEquals(cached)) {
-            writeProviderAtomically(file, approvedCache)
+        val checked = approvedCache ?: return@runCatching false
+        if (!checked.contentEquals(cached)) {
+            writeProviderAtomically(file, checked)
             if (cachedAt > 0L) file.setLastModified(cachedAt)
         }
+        validated.edit().putString(source.id, digest(checked)).apply()
         true
     }.onFailure { Log.w(TAG, "Could not prepare provider ${source.id}", it) }
         .getOrDefault(false)

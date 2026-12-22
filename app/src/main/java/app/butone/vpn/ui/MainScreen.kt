@@ -299,10 +299,11 @@ private fun Info(phase: Phase, status: VpnStatus) {
             }
             Phase.Searching -> {
                 val progress = liveProgress ?: previousProgress ?: return@Column
-                Title(stageTitle(progress.stage))
+                Title(if (progress.stage == ConnectionStage.WAITING_FOR_SERVERS && progress.candidateTotal == 0)
+                    "Ожидаем сеть" else stageTitle(progress.stage))
                 Sub(progress.detail, maxWidth = true)
                 if (progress.candidateTotal > 0) {
-                    Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal}")
+                    Sub("Проверено ${progress.candidateIndex} из ${progress.candidateTotal} · в каталоге ${progress.total}", maxWidth = true)
                 }
                 if (!progress.stage.isBackground) {
                     ConnectionServiceGrid(progress.services)
@@ -332,7 +333,7 @@ private fun Info(phase: Phase, status: VpnStatus) {
                 ServiceStatusGrid(s.services)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Доступно серверов: ${s.alive} из ${s.total}" +
+                    "Проверено и доступно ${s.alive} · в каталоге ${s.total}" +
                         (s.pool?.let { " · $it" } ?: ""),
                     color = Palette.TextDim,
                     fontSize = 12.sp,

@@ -22,7 +22,7 @@ class CoreApi(private val secret: String) {
         val protocol: String,
     ) {
         /** Stable identity for reputation; display names can be identical across sources. */
-        val id: String get() = PROFILE_SUFFIX.find(name)?.groupValues?.get(1) ?: "$provider|$name"
+        val id: String = PROFILE_SUFFIX.find(name)?.groupValues?.get(1) ?: "$provider|$name"
     }
 
     data class ConnectionBytes(val upload: Long, val download: Long)
@@ -264,26 +264,33 @@ class CoreApi(private val secret: String) {
             else -> 5
         }
 
-        fun verifiedServer(candidate: Candidate): VerifiedServer {
-            val flag = FLAG.find(candidate.name)
-            val iso = flag?.value?.codePoints()?.toArray()
-                ?.joinToString("") { ('A'.code + it - 0x1F1E6).toChar().toString() }
-                ?.takeIf { it in COUNTRY_CODES }
-            val region = if (flag != null && iso != null) {
-                ServerRegion(iso, Locale("", iso).getDisplayCountry(RUSSIAN), flag.value)
-            } else {
-                UNKNOWN_REGION
+        private fun region(code: String): ServerRegion {
+            val flag = code.map { String(Character.toChars(0x1F1E6 + (it - 'A'))) }.joinToString("")
+            return ServerRegion(code, Locale("", code).getDisplayCountry(RUSSIAN), flag)
+        }
+
+        // A feed can put its handle in any field. Only a real ISO flag or
+        // a country confirmed through the actual proxy is a location.
+        private fun location(raw: String, exit: String?): Pair<ServerRegion, String?> {
+            val match = FLAG.findAll(raw).mapNotNull { flag ->
+                val code = flag.value.codePoints().toArray()
+                    .joinToString("") { ('A'.code + it - 0x1F1E6).toChar().toString() }
+                if (code in COUNTRY_CODES) flag to code else null
+            }.firstOrNull()
+            val code = exit?.takeIf { it in COUNTRY_CODES } ?: match?.second
+                ?: return UNKNOWN_REGION to null
+            val city = match?.takeIf { it.second == code }?.let {
+                raw.substring(it.first.range.last + 1).replace(PROFILE_SUFFIX, "")
+                    .substringBefore('|').replace('，', ',').substringAfter(',', "").trim()
+                    .takeIf { text -> text.length in 1..42 && text.all { c ->
+                        c.isLetter() || c in " -.'’"
+                    } }
             }
-            val city = flag?.takeIf { iso != null }?.let {
-                candidate.name.substring(it.range.last + 1)
-                    .replace(PROFILE_SUFFIX, "")
-                    .substringBefore('|')
-                    .replace('，', ',')
-                    .substringAfter(',', "")
-                    .trim()
-                    .take(42)
-                    .takeIf(String::isNotEmpty)
-            }
+            return region(code) to city
+        }
+
+        fun verifiedServer(candidate: Candidate, exit: String? = null): VerifiedServer {
+            val (region, city) = location(candidate.name, exit)
             val fingerprint = PROFILE_SUFFIX.find(candidate.name)?.groupValues?.get(1)
                 ?: candidate.id.hashCode().toUInt().toString(16).padStart(8, '0')
             val displayCode = "${region.code.ifEmpty { "SR" }}-${fingerprint.take(8).uppercase(Locale.ROOT)}"
@@ -301,12 +308,10 @@ class CoreApi(private val secret: String) {
             "dns.quad9.net",
         )
 
-        /** "Igareck Node 001 | 🇫🇮 Finland， Helsinki | [BL]" -> "🇫🇮 Finland, Helsinki" */
-        fun prettyName(raw: String): String {
-            val withoutProvider = raw.replace(Regex("^\\[[^]]+]\\s*"), "").replace(PROFILE_SUFFIX, "")
-            val parts = withoutProvider.split("|").map { it.trim() }.filter { it.isNotEmpty() }
-            val name = if (parts.size >= 2) parts[1] else withoutProvider
-            return name.replace("，", ", ").replace(Regex("\\s+"), " ").take(40)
+        fun prettyName(raw: String, exit: String? = null): String {
+            val (region, city) = location(raw, exit)
+            if (region.code.isEmpty()) return region.country
+            return region.flag + " " + region.country + (city?.let { ", $it" } ?: "")
         }
     }
 }

@@ -126,7 +126,7 @@ jobs:
           if [[ "$PHONE_ONLY" == true ]]; then
             task="assemblePhone${task#assemble}"
           fi
-          gradle --no-daemon "$task"
+          gradle --no-daemon testPhoneDebugUnitTest "$task"
           find app/build/outputs/apk -type f -name '*.apk' -print
 
       - name: Prepare APK deliverables

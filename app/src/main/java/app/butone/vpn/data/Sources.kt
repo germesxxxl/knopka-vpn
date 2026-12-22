@@ -1,5 +1,7 @@
 package app.butone.vpn.data
 
+import app.butone.vpn.BuildConfig
+
 /**
  * A public, auto-updated Clash/Mihomo subscription. [urls] are mirrors of the
  * same file, tried in order; raw.githubusercontent.com is often blocked in
@@ -44,5 +46,10 @@ object Sources {
         // lazy last-resort pool because its tests are not performed in Russia.
         Source("global_reserve", radikal("fast/clash.yaml")),
         Source("fox_reserve", listOf("https://sub.foxdetector.com/en/top500/clash.yaml")),
+    ) + if (BuildConfig.IS_TV) emptyList() else listOf(
+        Source("ru_white_all", igareck("Export/Clash/GLOBAL/WHITE-CIDR-RU-all-clash-global.yaml")),
+        Source("ru_white_sni", igareck("Export/Clash/GLOBAL/WHITE-SNI-RU-all-clash-global.yaml")),
+        Source("radar", listOf("https://radarhub.top/clash.yaml")),
+        Source("free_nodes", listOf("https://735754647.github.io/Free-Nodes/clash.yaml")),
     )
 }

@@ -102,6 +102,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     // Mihomo core, built by gomobile from ../core (see .github/workflows/build.yml)
     implementation(files("libs/core.aar"))
 

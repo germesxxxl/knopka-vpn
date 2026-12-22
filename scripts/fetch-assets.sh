@@ -38,4 +38,20 @@ else
   echo "fox_reserve: optional snapshot unavailable"
 fi
 
+# Optional public subscriptions. Routing directives are discarded on import.
+optional_snapshot() {
+  local dest="$A/subs/$1.yaml"
+  if curl -fsSL --proto '=https' --max-time 25 --max-filesize 2097152 -A 'clash.meta' -o "$dest" "$2" &&
+    grep -q '^proxies:' "$dest"; then
+    echo "$1: optional snapshot downloaded"
+  else
+    rm -f "$dest"
+    echo "$1: optional snapshot unavailable"
+  fi
+}
+optional_snapshot ru_white_all "$IG/Export/Clash/GLOBAL/WHITE-CIDR-RU-all-clash-global.yaml"
+optional_snapshot ru_white_sni "$IG/Export/Clash/GLOBAL/WHITE-SNI-RU-all-clash-global.yaml"
+optional_snapshot radar "https://radarhub.top/clash.yaml"
+optional_snapshot free_nodes "https://735754647.github.io/Free-Nodes/clash.yaml"
+
 date +%s > "$A/subs/snapshot-epoch.txt"
