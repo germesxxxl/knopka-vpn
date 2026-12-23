@@ -170,6 +170,12 @@ func checkProxyHTTPS(ctx context.Context, proxy C.Proxy, target string, expected
 		result.HTTPS = "ok"
 		if target == countryURL {
 			result.country = traceCountry(response.Body)
+		} else if target == "https://www.instagram.com/robots.txt" || target == "https://web.whatsapp.com/favicon.ico" {
+			var first [1]byte
+			if _, err := io.ReadFull(response.Body, first[:]); err != nil {
+				result.HTTPS = "empty_response"
+				return
+			}
 		}
 		result.Delay = max(1, time.Since(started).Milliseconds())
 	} else {

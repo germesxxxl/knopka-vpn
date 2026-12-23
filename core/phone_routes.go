@@ -37,7 +37,30 @@ func SelectedRoute(group string) string {
 // CheckRoute verifies the HTTP status through exactly one provider route.
 // The bridge returns only a duration; no selector change or direct fallback.
 func CheckRoute(provider, name string, destination, timeoutMs int32) int64 {
-	if timeoutMs <= 0 || destination < 0 || int(destination) >= len(diagnosticTargets) {
+	if destination < 0 || int(destination) >= len(diagnosticTargets) {
+		return 0
+	}
+	target := diagnosticTargets[destination]
+	return routeDelay(provider, name, target.url, target.expected, timeoutMs)
+}
+
+// CheckService uses the same fixed resources as the visible badges, but
+// dials through the candidate without touching AUTO or the active tunnel.
+func CheckService(provider, name string, service, timeoutMs int32) int64 {
+	switch service {
+	case 0:
+		return routeDelay(provider, name, "https://www.youtube.com/generate_204", 204, timeoutMs)
+	case 1:
+		return routeDelay(provider, name, "https://www.instagram.com/robots.txt", 200, timeoutMs)
+	case 2:
+		return routeDelay(provider, name, "https://web.whatsapp.com/favicon.ico", 200, timeoutMs)
+	default:
+		return 0
+	}
+}
+
+func routeDelay(provider, name, url string, status int, timeoutMs int32) int64 {
+	if timeoutMs <= 0 {
 		return 0
 	}
 	source := tunnel.Providers()[provider]
@@ -48,9 +71,8 @@ func CheckRoute(provider, name string, destination, timeoutMs int32) int64 {
 		if p.Name() == name {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 			defer cancel()
-			target := diagnosticTargets[destination]
 			var result proxyDiagnosis
-			checkProxyHTTPS(ctx, p, target.url, target.expected, &result)
+			checkProxyHTTPS(ctx, p, url, status, &result)
 			return result.Delay
 		}
 	}
