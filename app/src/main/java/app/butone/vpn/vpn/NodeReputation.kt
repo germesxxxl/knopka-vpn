@@ -7,6 +7,44 @@ class NodeReputation(context: Context, private val network: String) {
     private val prefs = context.getSharedPreferences("node_reputation_v2", Context.MODE_PRIVATE)
     private val transport = network.substringBefore('_')
 
+    private val estimates = context.getSharedPreferences("route_quality_v1_$transport", Context.MODE_PRIVATE)
+    private val history = RouteHistory().apply { restore(estimates.all, System.currentTimeMillis()) }
+    private var lastSave = 0L
+
+    fun observe(c: CoreApi.Candidate, ms: Int?, services: Int? = null, dropped: Boolean = false) {
+        val now = System.currentTimeMillis()
+        history.observe(c, ms, services, now, dropped)
+        if (dropped || services != null || now - lastSave >= 15_000L) flush()
+    }
+
+    fun learnedProfiles() = history.learnedProfiles()
+
+    fun flush() {
+        val changes = history.drain()
+        if (changes.isEmpty()) return
+        val editor = estimates.edit()
+        changes.forEach { (key, value) -> editor.putString(key, value) }
+        editor.apply()
+        lastSave = System.currentTimeMillis()
+    }
+
+    /** Interleave learned picks with diverse profiles so a past success cannot
+     * starve unfamiliar sources. Keep the whole queue. */
+    fun prioritize(ordered: List<CoreApi.Candidate>): List<CoreApi.Candidate> {
+        val now = System.currentTimeMillis()
+        val scores = ordered.associate { it.id to history.priority(it, now) }
+        val positive = ordered.filter { scores.getValue(it.id) > 0 }
+            .sortedByDescending { scores.getValue(it.id) }
+        val mixed = linkedMapOf<String, CoreApi.Candidate>()
+        val (regular, penalized) = ordered.partition { scores.getValue(it.id) >= -15.0 }
+        (regular + penalized).forEachIndexed { index, c ->
+            positive.getOrNull(index)?.let { mixed[it.id] = it }
+            mixed[c.id] = c
+        }
+        val (cooling, available) = mixed.values.partition { isCoolingDown(it.id) }
+        return available + cooling
+    }
+
     fun isCoolingDown(node: String): Boolean = cooldownUntil(node) > System.currentTimeMillis()
 
     fun recordFailure(node: String): Long {

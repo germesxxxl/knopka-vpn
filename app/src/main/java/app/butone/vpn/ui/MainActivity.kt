@@ -19,6 +19,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,7 +92,17 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     footer = {
-                        TextButton(onClick = { showServers = true }) { Text("Серверы") }
+                        val directory by VpnState.directory.collectAsStateWithLifecycle()
+                        val looking = directory.pendingId == VpnState.NEXT
+                        Row {
+                            TextButton(onClick = { showServers = true }) { Text("Серверы") }
+                            if (status is VpnStatus.Connected) {
+                                TextButton(onClick = { VpnState.chooseServer(VpnState.NEXT) }) {
+                                    Text(if (looking) "Отменить поиск" else "Следующий сервер")
+                                }
+                            }
+                        }
+                        if (looking) Text("Ищем замену. VPN включён", color = Palette.TextDim)
                         TextButton(onClick = ::openPrivacy) { Text("Конфиденциальность") }
                     },
                 )

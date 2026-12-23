@@ -94,6 +94,7 @@ object VpnState {
     val directory: StateFlow<ServerDirectory> = directoryState
     internal val choices = Channel<String>(Channel.CONFLATED)
     const val AUTO = ""
+    const val NEXT = ":next:"
 
     fun chooseServer(id: String) {
         if (isActive) choices.trySend(id)

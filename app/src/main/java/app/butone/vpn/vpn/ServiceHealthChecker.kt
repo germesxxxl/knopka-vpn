@@ -50,6 +50,16 @@ class ServiceHealthChecker(private val proxyPort: Int = ConfigBuilder.MIXED_PORT
         Report(listOf(youTube, instagram, telegramResult, whatsApp))
     }
 
+    suspend fun standby(candidate: CoreApi.Candidate, telegram: Result): Report = coroutineScope {
+        val web = listOf("YouTube", "Instagram", "WhatsApp").mapIndexed { index, name ->
+            async(Dispatchers.IO) {
+                val elapsed = Core.checkService(candidate.provider, candidate.name, index, TIMEOUT_MS)
+                Result(name, elapsed > 0, elapsed, "HTTPS")
+            }
+        }
+        Report(web.map { it.await() } + telegram)
+    }
+
     private fun http(service: String, address: String, exactStatus: Int? = null): Result {
         var status = -1
         var bytes = 0
